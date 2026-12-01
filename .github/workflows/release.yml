@@ -28,13 +28,10 @@ jobs:
         include:
           - { os: ubuntu-latest,    target: x86_64-unknown-linux-musl,  asset: espresso-linux-x86_64 }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, asset: espresso-linux-aarch64 }
-          - { os: macos-latest,     target: aarch64-apple-darwin,       asset: espresso-macos-aarch64 }
-          - { os: macos-latest,     target: x86_64-apple-darwin,        asset: espresso-macos-x86_64 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
-        if: runner.os == 'Linux'
       - run: rustup target add ${{ matrix.target }}
       - run: cargo build --release --target ${{ matrix.target }}
       - run: cp target/${{ matrix.target }}/release/espresso ${{ matrix.asset }}

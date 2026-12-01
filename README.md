@@ -6,7 +6,7 @@
   └─────┘   jev does the grunt work
 ```
 
-**espresso** is a small Rust terminal agent (~7 MB, one binary) that runs any model on [OpenRouter](https://openrouter.ai). Its main model is the *barista*. Next to it works **Jev**, a fast second agent that does the automation. Jev:
+**espresso** is a small Rust terminal agent for Linux (~7 MB, one binary) that runs any model on [OpenRouter](https://openrouter.ai), including the `openrouter/auto` decision model. Its main model is the *barista*. Next to it works **Jev**, a fast second agent that does the automation. Jev:
 
 - chooses which memory, skills and tools go into the barista's system prompt
 - picks a super skill (a playbook) for the request
@@ -48,19 +48,44 @@ To build from source: `cargo install --git https://github.com/thesnarkitecht/esp
 - **Browser:** built in. espresso drives Chrome over the DevTools protocol and uses your installed Chrome/Chromium, or downloads one to `~/.espresso/browser` on first use. Jev runs it as a sub-agent through the `browse` tool.
 - **Learning:** after a task with real tool work, Jev decides whether there's a reusable procedure. If so it writes `skills/<name>/SKILL.md`, rewrites a skill that turned out wrong, and saves durable facts to memory.
 
-## Live panes
+## The bar
 
-In the interactive mode the chat scrolls on top and live panes sit underneath:
+The interactive mode is a chat. The conversation scrolls on top, with your messages highlighted and replies rendered as light markdown. Live panes sit underneath, and the chat bar is pinned to the bottom:
 
 ```
+ › add a --json flag to the export command
+  ▸ shots 2 criteria
+  ▸ read src/export.rs
+  ▸ edit src/export.rs
 ╭─ terminal cargo test ───────────────╮╭─ jev ──────────────╮╭─ shots ────────────╮
-│running 7 tests                      ││poured 2 memory · …  ││● tests pass        │
-│test result: ok. 7 passed            ││✓ safe: cargo test   ││◐ README updated    │
+│running 7 tests                      ││poured 2 memory · …  ││● flag parses       │
+│test result: ok. 7 passed            ││✓ safe: cargo test   ││◐ output is json    │
 ╰─────────────────────────────────────╯╰────────────────────╯╰────────────────────╯
+────────────────────────────────────────────────────────────────────────────────────
+☕ ›
  ◠ caffeinating… tasting
 ```
 
+While it works, the line under the input cycles *brewing · caffeinating · dripping · energizing · drinking*.
+
 `/logging` opens a **logs** pane that shows everything as it happens (model calls, tool calls, Jev's decisions). The same log is always written to `~/.espresso/espresso.log`. The panes turn off automatically when output is piped or the window is small, and `--no-tiles` turns them off by hand.
+
+## Models
+
+Any OpenRouter model id works. `espresso setup` gives you a menu and checks the id against OpenRouter's live model list. `espresso models <search>` lists ids with context size and price.
+
+- `openrouter/auto` is OpenRouter's decision model: it picks a model for each request. The model it actually used shows in `/logging`.
+- `a,b,c` is a fallback chain: OpenRouter tries `a`, then `b`, then `c`.
+- Jev can use a separate key and endpoint (`jev_api_key`, `jev_base_url`), so a cheap, fast model can do the routing.
+
+## Bundled skills
+
+These ship inside the binary and Jev pours them in when they're relevant.
+
+- **Skills:** git-commit, debugging, testing, code-review, web-research, refactor, onboarding, browser-automation
+- **Super skills:** ship-it, fix-it, deep-research
+
+To override one, drop a folder with the same name into `~/.espresso/skills/` or `./.espresso/skills/`.
 
 ## Usage
 
@@ -71,9 +96,10 @@ espresso setup           set barista + jev keys/models and starter files
 espresso doctor          check keys, models and browser
 espresso skills          list the skills library
 espresso memory          show what espresso remembers
+espresso models [query]  browse OpenRouter models (ids, context, price)
 espresso update          update to the latest release
 
--m, --model <id>   barista model (default anthropic/claude-sonnet-5.5)
+-m, --model <id>   barista model (default anthropic/claude-sonnet-5.5; openrouter/auto, or a,b,c fallbacks)
 -j, --jev <id>     jev model     (default google/gemini-3.8-flash)
 -y, --yolo         skip jev's command checks
     --no-tiles     plain output

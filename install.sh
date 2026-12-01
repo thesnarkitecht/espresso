@@ -5,7 +5,7 @@ REPO="${ESPRESSO_REPO:-thesnarkitecht/espresso}"
 DIR="${ESPRESSO_INSTALL_DIR:-$HOME/.local/bin}"
 
 os=$(uname -s); arch=$(uname -m)
-case "$os" in Linux) os=linux ;; Darwin) os=macos ;; *) echo "espresso: unsupported OS $os" >&2; exit 1 ;; esac
+case "$os" in Linux) os=linux ;; *) echo "espresso: unsupported OS $os" >&2; exit 1 ;; esac
 case "$arch" in x86_64|amd64) arch=x86_64 ;; arm64|aarch64) arch=aarch64 ;; *) echo "espresso: unsupported arch $arch" >&2; exit 1 ;; esac
 asset="espresso-$os-$arch"
 

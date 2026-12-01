@@ -119,12 +119,17 @@ pub fn pour(text: &str) {
         return;
     }
     // ~2s max regardless of length
-    let n = text.chars().count().max(1);
+    let n = text.chars().filter(|c| !c.is_whitespace()).count().max(1);
     let per = Duration::from_micros((2_000_000 / n as u64).clamp(200, 8_000));
+    let mut esc = false;
     for c in text.chars() {
         let _ = write!(o, "{c}");
-        let _ = o.flush();
-        if !c.is_whitespace() {
+        if c == '\x1b' {
+            esc = true;
+        } else if esc {
+            esc = !c.is_ascii_alphabetic();
+        } else if !c.is_whitespace() {
+            let _ = o.flush();
             std::thread::sleep(per);
         }
     }
@@ -156,5 +161,85 @@ pub fn steam(lines: &[String]) {
         }
         let _ = e.flush();
         std::thread::sleep(Duration::from_millis(110));
+    }
+}
+
+/// Your message, echoed into the chat as a highlighted row.
+pub fn user_msg(text: &str) {
+    let w = crate::tiles::cols().unwrap_or(80);
+    eprintln!();
+    for (i, l) in text.lines().enumerate() {
+        let lead = if i == 0 { "›" } else { " " };
+        let body: String = format!(" {lead} {l}");
+        let n: usize = body.chars().map(crate::tiles::cells).sum();
+        let pad = " ".repeat(w.saturating_sub(n + 1));
+        eprintln!("{}", paint("48;5;236;38;5;223", &format!("{body}{pad}")));
+    }
+}
+
+/// The reply: a small header, then light markdown, poured out.
+pub fn answer(text: &str) {
+    eprintln!("\n{} {}", roast("☕"), bold(&crema("espresso")));
+    pour(&markdown(text.trim()));
+}
+
+/// Just enough markdown for a terminal: headers, bullets, **bold**, `code`, fenced blocks.
+pub fn markdown(src: &str) -> String {
+    let mut out = Vec::new();
+    let mut fence = false;
+    for line in src.lines() {
+        let t = line.trim_start();
+        if t.starts_with("```") {
+            fence = !fence;
+            continue;
+        }
+        if fence {
+            out.push(format!("  {}", paint("38;5;180", line)));
+            continue;
+        }
+        let l = if let Some(h) = t.strip_prefix("### ").or(t.strip_prefix("## ")).or(t.strip_prefix("# ")) {
+            bold(&crema(h))
+        } else if let Some(b) = t.strip_prefix("- ").or(t.strip_prefix("* ")) {
+            let indent = &line[..line.len() - t.len()];
+            format!("{indent}{} {}", roast("•"), inline(b))
+        } else {
+            inline(line)
+        };
+        out.push(format!("  {l}"));
+    }
+    out.join("\n")
+}
+
+fn inline(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix("**") {
+            if let Some(end) = r.find("**") {
+                out.push_str(&bold(&r[..end]));
+                rest = &r[end + 2..];
+                continue;
+            }
+        }
+        if let Some(r) = rest.strip_prefix('`') {
+            if let Some(end) = r.find('`') {
+                out.push_str(&paint("38;5;180", &r[..end]));
+                rest = &r[end + 1..];
+                continue;
+            }
+        }
+        let c = rest.chars().next().unwrap();
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn markdown_plain_when_no_color() {
+        std::env::set_var("NO_COLOR", "1");
+        assert_eq!(super::markdown("# Hi\n- **a** `b`\n```\nx\n```"), "  Hi\n  • a b\n  x");
     }
 }

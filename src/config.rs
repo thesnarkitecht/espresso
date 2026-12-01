@@ -75,9 +75,28 @@ fn describe(body: &str) -> String {
     lines.map(|l| l.trim().trim_start_matches('#').trim()).find(|l| !l.is_empty()).unwrap_or("").to_string()
 }
 
-/// Loads `<root>/<dir>/<name>/SKILL.md` from ~/.espresso then ./.espresso; project entries win.
+/// Default skills baked into the binary; anything in ~/.espresso or ./.espresso with the same name overrides them.
+const BUNDLED: &[(&str, &str, &str)] = &[
+    ("skills", "browser-automation", include_str!("../skills/browser-automation/SKILL.md")),
+    ("skills", "code-review", include_str!("../skills/code-review/SKILL.md")),
+    ("skills", "debugging", include_str!("../skills/debugging/SKILL.md")),
+    ("skills", "git-commit", include_str!("../skills/git-commit/SKILL.md")),
+    ("skills", "onboarding", include_str!("../skills/onboarding/SKILL.md")),
+    ("skills", "refactor", include_str!("../skills/refactor/SKILL.md")),
+    ("skills", "testing", include_str!("../skills/testing/SKILL.md")),
+    ("skills", "web-research", include_str!("../skills/web-research/SKILL.md")),
+    ("super-skills", "deep-research", include_str!("../super-skills/deep-research/SKILL.md")),
+    ("super-skills", "fix-it", include_str!("../super-skills/fix-it/SKILL.md")),
+    ("super-skills", "ship-it", include_str!("../super-skills/ship-it/SKILL.md")),
+];
+
+/// Bundled defaults, then `<root>/<dir>/<name>/SKILL.md` from ~/.espresso, then ./.espresso. Later wins.
 pub fn library(dir: &str) -> Vec<Entry> {
-    let mut out: Vec<Entry> = Vec::new();
+    let mut out: Vec<Entry> = BUNDLED
+        .iter()
+        .filter(|(d, _, _)| *d == dir)
+        .map(|(_, n, b)| Entry { name: n.to_string(), description: describe(b), body: b.to_string(), dir: PathBuf::new() })
+        .collect();
     for root in [home(), PathBuf::from(".espresso")] {
         let Ok(rd) = fs::read_dir(root.join(dir)) else { continue };
         let mut dirs: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
@@ -95,6 +114,9 @@ pub fn library(dir: &str) -> Vec<Entry> {
 /// Supporting files inside a skill folder (besides SKILL.md), for the model to read on demand.
 pub fn skill_files(e: &Entry) -> Vec<String> {
     let mut v = Vec::new();
+    if e.dir.as_os_str().is_empty() {
+        return vec![]; // bundled
+    }
     let mut stack = vec![e.dir.clone()];
     while let Some(d) = stack.pop() {
         for f in fs::read_dir(&d).into_iter().flatten().flatten() {

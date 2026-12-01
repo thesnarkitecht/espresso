@@ -109,7 +109,7 @@ impl Session {
         } else {
             ui::step("shots", &format!("{} criteria", shots.len()));
             for (i, s) in shots.iter().enumerate() {
-                eprintln!("  {} {}", ui::roast(&format!("◐ shot {}/{}", i + 1, shots.len())), ui::bold(s));
+                eprintln!("  {} {}", ui::roast(&format!("○ shot {}/{}", i + 1, shots.len())), ui::bold(s));
             }
             for (i, shot) in shots.iter().enumerate() {
                 board[i].0 = '◐';
@@ -230,8 +230,7 @@ If it's just a question or chat that needs no work, return an empty list. Reply 
 
     fn finish(&self, text: &str) {
         if !text.trim().is_empty() {
-            println!();
-            ui::pour(text.trim());
+            ui::answer(text);
             println!();
         }
     }

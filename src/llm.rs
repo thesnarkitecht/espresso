@@ -37,7 +37,12 @@ pub fn chat(cfg: &Config, who: Who, messages: &[Value], tools: Option<&Value>) -
     if key.is_empty() {
         return Err("no API key — run `espresso setup`".into());
     }
-    let mut body = json!({ "model": model, "messages": messages });
+    // "a,b,c" = OpenRouter fallback chain; "openrouter/auto" lets OpenRouter decide per request
+    let chain: Vec<&str> = model.split(',').map(str::trim).filter(|m| !m.is_empty()).collect();
+    let mut body = json!({ "model": chain.first().copied().unwrap_or(model), "messages": messages });
+    if chain.len() > 1 {
+        body["models"] = json!(chain);
+    }
     if let Some(t) = tools {
         body["tools"] = t.clone();
     }
@@ -59,6 +64,9 @@ pub fn chat(cfg: &Config, who: Who, messages: &[Value], tools: Option<&Value>) -
                 let v: Value = r.into_json().map_err(|e| e.to_string())?;
                 if let Some(e) = v.get("error") {
                     return Err(format!("{model}: {e}"));
+                }
+                if let Some(served) = v["model"].as_str().filter(|m| !chain.contains(m)) {
+                    crate::tiles::log(&format!("← routed to {served}"));
                 }
                 let msg = &v["choices"][0]["message"];
                 if msg.is_null() {
@@ -107,6 +115,13 @@ mod tests {
         assert_eq!(v["safe"], true);
         assert!(super::parse_json("nope").is_err());
     }
+}
+
+/// OpenRouter's public model list: [{id, name, context_length, pricing{prompt, completion}}].
+pub fn models(cfg: &Config) -> Result<Vec<Value>, String> {
+    let url = format!("{}/models", cfg.base_url.trim_end_matches('/'));
+    let v: Value = agent().get(&url).call().map_err(|e| e.to_string())?.into_json().map_err(|e| e.to_string())?;
+    Ok(v["data"].as_array().cloned().unwrap_or_default())
 }
 
 /// Plain HTTP GET for the `fetch` tool.

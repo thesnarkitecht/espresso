@@ -24,10 +24,12 @@ fn help() {
   espresso doctor          check key, models and browser
   espresso skills          list the skills library
   espresso memory          show what espresso remembers
+  espresso models [query]  browse OpenRouter models (ids, context, price)
   espresso update          update to the latest release
 
 {}
   -m, --model <id>         barista model   (default anthropic/claude-sonnet-5.5)
+                           openrouter/auto lets OpenRouter decide · a,b,c = fallbacks
   -j, --jev <id>           jev model       (default google/gemini-3.8-flash)
   -y, --yolo               skip jev's command vetting
       --no-tiles           plain output, no live panes
@@ -63,6 +65,12 @@ fn banner(cfg: &Config) {
 }
 
 fn main() {
+    // leave the terminal sane if interrupted mid-brew
+    let _ = ctrlc::set_handler(|| {
+        tiles::disable();
+        eprintln!("\n{}", ui::dim("interrupted."));
+        std::process::exit(130);
+    });
     let mut cfg = Config::load();
     let mut words: Vec<String> = Vec::new();
     let mut args = std::env::args().skip(1);
@@ -83,6 +91,7 @@ fn main() {
         Some("doctor") if words.len() == 1 => return doctor(&cfg),
         Some("skills") if words.len() == 1 => return list_skills(),
         Some("memory") if words.len() == 1 => return show_memory(),
+        Some("models") => return list_models(&cfg, &words[1..].join(" ")),
         _ => {}
     }
     let mut prompt = words.join(" ");
@@ -124,9 +133,14 @@ fn repl(mut s: agent::Session) {
     };
     let hist = config::home().join("history");
     let _ = rl.load_history(&hist);
+    let prompt = if std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none() { "\x1b[38;5;130m☕ ›\x1b[0m " } else { "☕ › " };
     loop {
         tiles::enable(); // re-fits after resizes
-        let line = match rl.readline("☕ › ") {
+        tiles::hint(&hint(&s.cfg));
+        tiles::input_begin();
+        let read = rl.readline(prompt);
+        tiles::input_end();
+        let line = match read {
             Ok(l) => l,
             Err(rustyline::error::ReadlineError::Interrupted) => continue,
             Err(_) => break,
@@ -134,6 +148,12 @@ fn repl(mut s: agent::Session) {
         let line = line.trim();
         if line.is_empty() {
             continue;
+        }
+        if !tiles::on() && std::io::stderr().is_terminal() {
+            eprint!("\x1b[1A\x1b[2K"); // replace the raw prompt line with the styled one
+        }
+        if !line.starts_with('/') {
+            ui::user_msg(line);
         }
         let _ = rl.add_history_entry(line);
         let _ = std::fs::create_dir_all(config::home());
@@ -144,6 +164,7 @@ fn repl(mut s: agent::Session) {
             "/help" => help(),
             "/clear" => {
                 s.clear();
+                tiles::clear();
                 ui::note("fresh cup.");
             }
             "/logging" | "/logs" => {
@@ -175,6 +196,16 @@ fn repl(mut s: agent::Session) {
         }
     }
     tiles::disable();
+}
+
+fn hint(cfg: &Config) -> String {
+    let short = |m: &str| m.rsplit('/').next().unwrap_or(m).to_string();
+    format!(
+        "barista {} · jev {}{} · /help · /logging · /clear · ctrl-d leaves",
+        short(&cfg.model),
+        short(&cfg.jev_model),
+        if cfg.yolo { " · yolo" } else { "" }
+    )
 }
 
 fn list_skills() {
@@ -226,11 +257,11 @@ fn setup() {
     };
     eprintln!("{}", ui::roast("barista — does the work"));
     set("api_key", ask("API key:", &cur.api_key, true));
-    set("model", ask("model:", &cur.model, false));
+    set("model", pick_model(&cur, &cur.model, BARISTA_PICKS));
     eprintln!("{}", ui::roast("jev — routes context, vets commands, browses, learns skills"));
     let jk = ask("API key (enter = same as barista):", &cur.jev_api_key, true);
     set("jev_api_key", jk);
-    set("jev_model", ask("model:", &cur.jev_model, false));
+    set("jev_model", pick_model(&cur, &cur.jev_model, JEV_PICKS));
     if v["api_key"].as_str().unwrap_or("").is_empty() {
         return ui::warn("a barista API key is required.");
     }
@@ -249,16 +280,75 @@ fn setup() {
         }
     };
     starter(home.join("style.md"), "Talk like a calm senior engineer: short sentences, no fluff, no emojis. Show results, not plans.\n");
-    starter(
-        home.join("super-skills/ship-it/SKILL.md"),
-        "---\nname: ship-it\ndescription: Building a new app, CLI or feature end-to-end and getting it running\n---\n\n# Ship it\n1. Read what exists before writing anything.\n2. Get the smallest working version running first, then iterate.\n3. Add one test per non-trivial piece of logic and run it.\n4. Leave a README section explaining how to run it.\n",
-    );
-    starter(
-        home.join("skills/git-commit/SKILL.md"),
-        "---\nname: git-commit\ndescription: Writing good git commits for the user's changes\n---\n\n# Git commit\n- `git status` and `git diff --stat` first.\n- Imperative subject under 60 chars; body says why.\n- Never commit secrets (.env, keys).\n",
-    );
     eprintln!("\n  {} saved {}", ui::green("✓"), path.display());
     eprintln!("  {} run {} to check the keys, {} to open the bar\n", ui::green("✓"), ui::bold("espresso doctor"), ui::bold("espresso"));
+}
+
+const BARISTA_PICKS: &[(&str, &str)] = &[
+    ("anthropic/claude-sonnet-5.5", "strong all-round coder (default)"),
+    ("openrouter/auto", "decision model: OpenRouter picks the best model per request"),
+    ("anthropic/claude-opus-5.5", "strongest, pricier"),
+    ("openai/gpt-5.5", "OpenAI flagship"),
+    ("moonshotai/kimi-k3", "open-weights, cheap"),
+    ("deepseek/deepseek-v4-pro", "open-weights, cheap"),
+];
+const JEV_PICKS: &[(&str, &str)] = &[
+    ("google/gemini-3.8-flash", "fast + cheap, good at routing (default)"),
+    ("anthropic/claude-haiku-5.5", "fast, careful"),
+    ("deepseek/deepseek-v4.1-flash", "very cheap"),
+    ("openrouter/auto", "decision model: OpenRouter picks per request"),
+];
+
+/// Number from the menu, a model id (checked against OpenRouter), "a,b" fallbacks, or enter to keep.
+fn pick_model(cfg: &Config, current: &str, picks: &[(&str, &str)]) -> String {
+    for (i, (id, why)) in picks.iter().enumerate() {
+        let mark = if *id == current { ui::green("●") } else { ui::dim("○") };
+        eprintln!("    {mark} {} {:<30} {}", ui::roast(&format!("{}", i + 1)), ui::crema(id), ui::dim(why));
+    }
+    let catalog: Vec<String> = llm::models(cfg).unwrap_or_default().iter().filter_map(|m| m["id"].as_str().map(String::from)).collect();
+    loop {
+        let a = ask("model (number, id, a,b fallbacks, or enter to keep):", current, false);
+        if a.is_empty() {
+            return a;
+        }
+        if let Ok(n) = a.parse::<usize>() {
+            if let Some((id, _)) = picks.get(n.wrapping_sub(1)) {
+                return id.to_string();
+            }
+            continue;
+        }
+        let unknown: Vec<&str> = a.split(',').map(str::trim).filter(|m| !catalog.is_empty() && !catalog.iter().any(|c| c == m)).collect();
+        if unknown.is_empty() {
+            return a;
+        }
+        let q = unknown[0].to_lowercase();
+        let near: Vec<&String> = catalog.iter().filter(|c| c.contains(&q) || q.split('/').next_back().is_some_and(|t| c.contains(t))).take(6).collect();
+        ui::warn(&format!("{} isn't an OpenRouter model id", unknown[0]));
+        if !near.is_empty() {
+            eprintln!("    {} {}", ui::dim("did you mean:"), near.iter().map(|s| ui::crema(s)).collect::<Vec<_>>().join("  "));
+        }
+    }
+}
+
+fn list_models(cfg: &Config, query: &str) {
+    let all = match llm::models(cfg) {
+        Ok(m) => m,
+        Err(e) => return ui::warn(&e),
+    };
+    let q = query.to_lowercase();
+    let per_m = |v: &serde_json::Value| v.as_str().and_then(|s| s.parse::<f64>().ok()).map(|p| format!("${:.2}", p * 1e6)).unwrap_or("-".into());
+    let mut n = 0;
+    for m in all.iter().filter(|m| q.split_whitespace().all(|w| m["id"].as_str().unwrap_or("").to_lowercase().contains(w))) {
+        eprintln!(
+            "  {:<48} {:>8} ctx  {:>8} in  {:>8} out",
+            ui::crema(m["id"].as_str().unwrap_or("")),
+            m["context_length"].as_u64().map(|c| format!("{}k", c / 1000)).unwrap_or_default(),
+            per_m(&m["pricing"]["prompt"]),
+            per_m(&m["pricing"]["completion"])
+        );
+        n += 1;
+    }
+    eprintln!("{}", ui::dim(&format!("{n} models · prices per 1M tokens · use any id with -m, /model, or espresso setup")));
 }
 
 fn doctor(cfg: &Config) {
