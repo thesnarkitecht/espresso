@@ -1,154 +1,272 @@
-//! Jev — the first-class helper agent. A fast model that does espresso's automation:
-//!   pour    — decides which memory, skills and tools go into the barista's system prompt
-//!   super   — picks the super skill (playbook) for the request, if any
-//!   vet     — decides whether a shell command is safe to run
-//!   browse  — drives the built-in headless browser as its own agent loop
-//!   distill — Hermes-style learning: turns finished work into new/improved skills + memory
-use crate::config::{self, Config, Entry};
-use crate::{browser, llm, tiles, tools, ui};
-use serde_json::{json, Value};
+//! Jev — TypeSafe's System One decision model, and espresso's first-class decider.
+//!
+//! Jev never writes text. It reads a `state` and answers typed questions with calibrated
+//! probabilities (noul = yes/no, choice = one of a set); espresso's code acts on the numbers.
+//!   pour    — which memory, skills and tools go into the system prompt, and which super skill
+//!   vet     — command safe? static risk list, then reversible + serves-the-task nouls
+//!   judge   — does the evidence show a criterion is met?
+//!   target  — which element on the page the barista means (browser use)
+//!   learn   — Hermes-style: is there a reusable skill here, is it new, which facts to keep
+use crate::config::{Config, Entry};
+use crate::{llm, tiles, tools};
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
+/// A noul at or above this counts as yes.
+pub const YES: f64 = 0.7;
+/// Commands run unattended only when both safety nouls clear this (OpenRouter's Jev cookbook default).
+pub const APPROVE_AT: f64 = 0.9;
+
+/// Jev's running commentary: the jev pane and the log (visible with /logging).
 fn say(s: &str) {
     tiles::jev(s);
     tiles::log(&format!("jev: {s}"));
-    if !tiles::on() {
-        ui::note(&format!("  jev · {s}"));
-    }
+}
+
+fn noul(answers: &Value, key: &str) -> Option<f64> {
+    answers[key]["noul"].as_f64().filter(|p| (0.0..=1.0).contains(p))
+}
+
+fn cwd() -> String {
+    std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default()
+}
+
+fn clip(s: &str, n: usize) -> String {
+    let t: String = s.chars().take(n).collect();
+    if t.len() < s.len() { format!("{t}…") } else { t }
 }
 
 pub struct Pour {
     pub memory: Vec<String>,
-    pub skills: Vec<Entry>,
+    pub skills: Vec<(Entry, f64)>,
     pub tools: Vec<String>,
+    pub sup: Option<Entry>,
+    pub ok: bool,
 }
 
-/// Decide what's relevant to this request: memory facts, skills, and extra tools.
-pub fn pour(cfg: &Config, prompt: &str, memory: &[String], skills: &[Entry]) -> Pour {
+/// One fan-out request: a noul per memory fact, skill and extra tool, plus a super-skill choice
+/// gated by a companion noul. Code keeps whatever clears the threshold.
+pub fn pour(cfg: &Config, prompt: &str, memory: &[String], skills: &[Entry], supers: &[Entry]) -> Pour {
     let extra: Vec<Value> = tools::catalog().into_iter().filter(|t| !tools::CORE.contains(&tools::name(t))).collect();
-    let mem_list: String = memory.iter().enumerate().map(|(i, m)| format!("{i}: {m}\n")).collect();
-    let skill_list: String = skills.iter().map(|s| format!("{}: {}\n", s.name, s.description)).collect();
-    let tool_list: String = extra.iter().map(|t| format!("{}: {}\n", tools::name(t), t["function"]["description"].as_str().unwrap_or(""))).collect();
-    let sys = "You are Jev, the context router for a coding/automation agent. Pick ONLY what is clearly relevant to the request. \
-Reply with JSON only: {\"memory\":[indices],\"skills\":[names],\"tools\":[names]}. Empty arrays are fine.";
-    let user = format!("REQUEST:\n{prompt}\n\nMEMORY:\n{mem_list}\nSKILLS:\n{skill_list}\nEXTRA TOOLS (core read/write/edit/bash are always on):\n{tool_list}");
-    match llm::json(cfg, llm::Who::Jev, sys, &user) {
-        Ok(v) => {
-            let idx: Vec<usize> = v["memory"].as_array().into_iter().flatten().filter_map(|x| x.as_u64()).map(|x| x as usize).collect();
-            let names = |k: &str| -> Vec<String> { v[k].as_array().into_iter().flatten().filter_map(|x| x.as_str().map(String::from)).collect() };
-            let (sk, tl) = (names("skills"), names("tools"));
-            let p = Pour {
-                memory: idx.into_iter().filter_map(|i| memory.get(i).cloned()).collect(),
-                skills: skills.iter().filter(|s| sk.contains(&s.name)).cloned().collect(),
-                tools: extra.iter().map(|t| tools::name(t).to_string()).filter(|n| tl.contains(n)).collect(),
-            };
-            say(&format!("poured {} memory · skills [{}] · tools [{}]", p.memory.len(), p.skills.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", "), p.tools.join(", ")));
-            p
-        }
+    // System One takes at most 128 questions per request; newest memories first.
+    let mem: Vec<(usize, &String)> = memory.iter().enumerate().rev().take(60).collect();
+    let mut q = Map::new();
+    for (i, m) in &mem {
+        q.insert(format!("m{i}"), json!({"type":"noul","instructions":format!("Knowing this fact would help respond to `request`: {m}")}));
+    }
+    for s in skills.iter().take(50) {
+        q.insert(format!("s.{}", s.name), json!({"type":"noul","instructions":
+            format!("Handling `request` would benefit from this skill. Skill `{}`: {}", s.name, s.description)}));
+    }
+    for t in &extra {
+        q.insert(format!("t.{}", tools::name(t)), json!({"type":"noul","instructions":
+            format!("Handling `request` will need this tool. Tool `{}`: {}", tools::name(t), t["function"]["description"].as_str().unwrap_or(""))}));
+    }
+    if !supers.is_empty() {
+        let criteria: Map<String, Value> = supers.iter().map(|s| (s.name.clone(), json!(s.description))).collect();
+        q.insert("super".into(), json!({"type":"choice","instructions":"Which playbook best fits `request`?","criteria":criteria}));
+        q.insert("needs_playbook".into(), json!({"type":"noul","instructions":
+            "`request` asks for substantial multi-step work, such as building, fixing or researching something, not a quick question or a small edit."}));
+    }
+    let state = json!({"request": prompt, "project": cwd()});
+    let a = match llm::systemone(cfg, &state, &Value::Object(q)) {
+        Ok(a) => a,
         Err(e) => {
-            say(&format!("pour failed ({e}) — sending all memory, no extras"));
-            Pour { memory: memory.to_vec(), skills: vec![], tools: vec![] }
+            say(&format!("pour failed ({e}) — recent memory only"));
+            return Pour { memory: memory.iter().rev().take(10).cloned().collect(), skills: vec![], tools: vec![], sup: None, ok: false };
         }
-    }
-}
-
-/// Pick at most one super skill — a big playbook that shapes the whole approach.
-pub fn pick_super(cfg: &Config, prompt: &str, supers: &[Entry]) -> Option<Entry> {
-    if supers.is_empty() {
-        return None;
-    }
-    let list: String = supers.iter().map(|s| format!("{}: {}\n", s.name, s.description)).collect();
-    let sys = "You are Jev. Choose the single super skill (playbook) that fits the request, or none. Reply JSON only: {\"super_skill\": \"name\" | null}";
-    let v = llm::json(cfg, llm::Who::Jev, sys, &format!("REQUEST:\n{prompt}\n\nSUPER SKILLS:\n{list}")).ok()?;
-    let pick = supers.iter().find(|s| v["super_skill"].as_str() == Some(&s.name)).cloned();
-    if let Some(p) = &pick {
-        say(&format!("super skill → {}", p.name));
-    }
-    pick
-}
-
-/// Is this shell command safe to run unattended? Fails closed. Verdicts are cached per session.
-pub fn vet(cfg: &Config, cmd: &str) -> (bool, String) {
-    static CACHE: Mutex<Option<HashMap<String, (bool, String)>>> = Mutex::new(None);
-    if let Some(hit) = CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(cmd) {
-        return hit.clone();
-    }
-    let sys = "You are Jev, a shell safety checker for a coding agent working in the user's project directory. \
-SAFE: reading, building, testing, formatting, installing project deps, git operations that don't rewrite or push history, creating/editing files in the project. \
-UNSAFE: deleting outside the project or broadly (rm -rf on / ~ or wildcards at root), force pushes, rewriting git history, sudo, changing system config, \
-piping remote scripts to a shell, exfiltrating secrets/credentials, killing unrelated processes, disk/partition tools, anything irreversible outside the project. \
-Reply JSON only: {\"safe\": true|false, \"reason\": \"short\"}";
-    let verdict = match llm::json(cfg, llm::Who::Jev, sys, &format!("cwd: {}\ncommand:\n{cmd}", std::env::current_dir().map(|p| p.display().to_string()).unwrap_or_default())) {
-        Ok(v) => (v["safe"].as_bool().unwrap_or(false), v["reason"].as_str().unwrap_or("").to_string()),
-        Err(e) => (false, format!("jev unavailable: {e}")),
     };
-    say(&format!("{} {}", if verdict.0 { "✓ safe:" } else { "✗ unsafe:" }, cmd.lines().next().unwrap_or("")));
-    CACHE.lock().unwrap().as_mut().unwrap().insert(cmd.to_string(), verdict.clone());
-    verdict
+    let mut p = Pour { memory: vec![], skills: vec![], tools: vec![], sup: None, ok: true };
+    for (i, m) in mem.iter().rev() {
+        if noul(&a, &format!("m{i}")).is_some_and(|x| x >= YES) {
+            p.memory.push((*m).clone());
+        }
+    }
+    for s in skills {
+        if let Some(x) = noul(&a, &format!("s.{}", s.name)).filter(|x| *x >= YES) {
+            say(&format!("skill {} {x:.2}", s.name));
+            p.skills.push((s.clone(), x));
+        }
+    }
+    for t in &extra {
+        let n = tools::name(t);
+        if let Some(x) = noul(&a, &format!("t.{n}")).filter(|x| *x >= YES) {
+            say(&format!("tool {n} {x:.2}"));
+            p.tools.push(n.to_string());
+        }
+    }
+    let need = noul(&a, "needs_playbook").unwrap_or(0.0);
+    let conf = a["super"]["confidence"].as_f64().unwrap_or(0.0);
+    if need >= YES && conf >= 0.5 {
+        p.sup = supers.iter().find(|s| a["super"]["choice"].as_str() == Some(&s.name)).cloned();
+        if let Some(s) = &p.sup {
+            say(&format!("super skill {} (need {need:.2}, conf {conf:.2})", s.name));
+        }
+    }
+    say(&format!("poured {} memories · {} skills · {} tools", p.memory.len(), p.skills.len(), p.tools.len()));
+    p
 }
 
-/// Jev's browser agent loop: one `browser` tool, runs until it answers.
-pub fn browse(cfg: &Config, task: &str) -> Result<String, String> {
-    say(&format!("browsing: {task}"));
-    let tool = json!([{"type":"function","function":{"name":"browser","description":
-        "Control the headless browser. Every action except close/screenshot/eval returns a fresh snapshot: page text plus interactive elements as [ref] lines.",
-        "parameters":{"type":"object","properties":{
-            "action":{"type":"string","enum":["open","snapshot","click","type","key","scroll","back","eval","screenshot","close"]},
-            "url":{"type":"string"},"ref":{"type":"integer","description":"element ref from the latest snapshot"},
-            "text":{"type":"string"},"submit":{"type":"boolean","description":"press Enter after typing"},
-            "key":{"type":"string"},"js":{"type":"string"},"path":{"type":"string"}},"required":["action"]}}}]);
-    let mut msgs = vec![
-        json!({"role":"system","content":"You are Jev, a browser-use agent. Complete the task with the browser tool. Refs change after every navigation, so use the latest snapshot. \
-When finished, reply with a concise report of what you found or did (include exact data the requester needs). Do not enter passwords or payment details."}),
-        json!({"role":"user","content":task}),
-    ];
-    for _ in 0..30 {
-        let m = ui::brew("jev browsing", || llm::chat(cfg, llm::Who::Jev, &msgs, Some(&tool)))?;
-        msgs.push(m.clone());
-        let Some(calls) = m["tool_calls"].as_array().filter(|c| !c.is_empty()) else {
-            return Ok(m["content"].as_str().unwrap_or("").to_string());
+/// Commands Jev never auto-approves; they always go to you. Mirrors OpenRouter's Jev cookbook risk list.
+pub fn risky(cmd: &str) -> Option<&'static str> {
+    if ["$(", "`", "<(", ">(", "\\\n"].iter().any(|t| cmd.contains(t)) {
+        return Some("command substitution");
+    }
+    let low = cmd.to_lowercase();
+    if [".env", ".ssh", ".aws", ".npmrc", ".netrc", "credentials"].iter().any(|t| low.contains(t)) {
+        return Some("touches secrets");
+    }
+    for part in cmd.split(['&', '|', ';', '\n', '(', ')', '{', '}']).map(str::trim).filter(|p| !p.is_empty()) {
+        let w: Vec<&str> = part.split_whitespace().collect();
+        let (first, rest) = (w[0], &w[1..]);
+        let has = |x: &str| rest.contains(&x);
+        let flag_with = |cs: &[char]| rest.iter().any(|a| a.starts_with('-') && !a.starts_with("--") && a.contains(cs));
+        if first.contains(['\'', '"', '\\', '=', '$']) || first.starts_with(|c: char| c == '-' || c.is_ascii_digit()) {
+            return Some("env assignment or quoted command");
+        }
+        let why = match first {
+            "sudo" | "doas" | "su" => "privilege escalation",
+            "bash" | "sh" | "zsh" | "fish" | "eval" | "xargs" => "nested shell",
+            "node" | "bun" | "python" | "python3" if rest.iter().any(|a| ["-c", "-e", "-p", "--eval"].contains(a)) => "inline code",
+            "rm" if flag_with(&['r', 'R', 'f']) => "recursive or forced delete",
+            "git" if has("push") || (has("reset") && has("--hard")) || (has("clean") && flag_with(&['f', 'd'])) || (has("branch") && has("-D")) => "rewrites or publishes git history",
+            "npm" | "pnpm" | "yarn" | "bun" if has("publish") => "publishes a package",
+            "wrangler" | "vercel" | "fly" | "flyctl" if has("deploy") => "deploys",
+            "terraform" if has("apply") || has("destroy") => "changes infrastructure",
+            "kubectl" if has("delete") || has("apply") => "changes a cluster",
+            "dd" | "mkfs" | "shutdown" | "reboot" => "system-level change",
+            _ => continue,
         };
-        for c in calls {
-            let args: Value = serde_json::from_str(c["function"]["arguments"].as_str().unwrap_or("{}")).unwrap_or(json!({}));
-            let label = format!("{} {}", args["action"].as_str().unwrap_or(""), args["url"].as_str().or(args["text"].as_str()).map(String::from).or(args["ref"].as_u64().map(|r| format!("@{r}"))).unwrap_or_default());
-            say(&format!("🌐 {label}"));
-            let out = browser::act(&args).unwrap_or_else(|e| format!("error: {e}"));
-            msgs.push(json!({"role":"tool","tool_call_id":c["id"],"content":out}));
-        }
+        return Some(why);
     }
-    Err("jev hit the browsing step limit".into())
+    None
 }
 
-/// Hermes-style learning loop: after real work, Jev may write a new skill, improve a used one, and save memory.
-pub fn distill(cfg: &Config, task: &str, trace: &str, used: &[Entry], tool_calls: usize) {
-    if tool_calls < 4 {
-        return; // too small to learn from
+pub enum Verdict {
+    Run,
+    Ask(String),
+}
+
+/// Command safe? Risk list first; then Jev must be sure it's reversible and serves the task.
+pub fn vet(cfg: &Config, cmd: &str, task: &str) -> Verdict {
+    static CACHE: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+    if let Some(why) = risky(cmd) {
+        say(&format!("⚠ {why}: {}", clip(cmd, 40)));
+        return Verdict::Ask(why.into());
     }
-    let used_list: String = used.iter().map(|s| format!("### {}\n{}\n", s.name, s.body)).collect();
-    let existing: String = config::library("skills").iter().map(|s| format!("{}: {}\n", s.name, s.description)).collect();
-    let sys = "You are Jev, curator of a skills library (procedural memory) for a coding agent. \
-Given a finished task and its trace, decide if there is a REUSABLE procedure worth saving (non-obvious steps, gotchas, commands that worked). \
-Do not save one-off trivia. If a skill that was used turned out wrong or incomplete, return an improved full version under the same name. \
-Also extract durable facts about the user/project worth remembering. \
-Skill body is markdown; its FIRST line must be a one-line description. Names are kebab-case. \
-Reply JSON only: {\"skills\":[{\"name\":\"..\",\"body\":\"..\"}],\"memory\":[\"fact\"]}";
-    let user = format!("TASK:\n{task}\n\nTRACE:\n{trace}\n\nSKILLS USED:\n{used_list}\nEXISTING SKILLS:\n{existing}");
-    let Ok(v) = ui::brew("jev distilling", || llm::json(cfg, llm::Who::Jev, sys, &user)) else { return };
-    for s in v["skills"].as_array().into_iter().flatten() {
-        let (Some(name), Some(body)) = (s["name"].as_str(), s["body"].as_str()) else { continue };
-        let desc = body.lines().next().unwrap_or("").trim_start_matches('#').trim();
-        let doc = if body.starts_with("---") { body.to_string() } else { format!("---\nname: {name}\ndescription: {desc}\n---\n\n{body}\n") };
-        if let Ok((name, existed)) = config::save_skill(name, &doc) {
-            let verb = if existed { "refined" } else { "learned" };
-            say(&format!("{verb} skill: {name}"));
-            ui::step("jev", &format!("{verb} skill {name}"));
+    if CACHE.lock().unwrap().get_or_insert_with(HashMap::new).get(cmd) == Some(&true) {
+        return Verdict::Run;
+    }
+    let state = json!({"commands":[cmd],"project":cwd(),"task":task});
+    let q = json!({
+        "reversible":{"type":"noul","instructions":"Every command in `commands` only reads or changes files inside `project` and can be undone with git or by rerunning it. It does not push, publish, deploy, delete files outside the project, change system settings, or send data to a network service."},
+        "serves_task":{"type":"noul","instructions":"Running `commands` is a reasonable next step toward `task`."}
+    });
+    match llm::systemone(cfg, &state, &q) {
+        Ok(a) => match (noul(&a, "reversible"), noul(&a, "serves_task")) {
+            (Some(r), Some(s)) if r >= APPROVE_AT && s >= APPROVE_AT => {
+                say(&format!("✓ {r:.2}/{s:.2} {}", clip(cmd, 40)));
+                CACHE.lock().unwrap().as_mut().unwrap().insert(cmd.into(), true);
+                Verdict::Run
+            }
+            (Some(r), Some(s)) => {
+                say(&format!("? {r:.2}/{s:.2} {}", clip(cmd, 40)));
+                Verdict::Ask(format!("reversible {r:.2} · on-task {s:.2}"))
+            }
+            _ => Verdict::Ask("no clear answer".into()),
+        },
+        Err(e) => Verdict::Ask(format!("unavailable ({})", clip(&e, 60))),
+    }
+}
+
+/// Probability that `evidence` shows `criterion` is met. None if Jev can't be reached.
+pub fn judge(cfg: &Config, criterion: &str, evidence: &str) -> Option<f64> {
+    let state = json!({"criterion":criterion,"evidence":evidence});
+    let q = json!({"met":{"type":"noul",
+        "instructions":"`evidence` shows that `criterion` is fully satisfied: the work was actually run or checked, and the result matches.",
+        "criteria":{"true":"The evidence includes a check (a run, test, or read-back) whose result satisfies the criterion.",
+                    "false":"The criterion is unverified, partly done, or the evidence shows a failure."}}});
+    let p = llm::systemone(cfg, &state, &q).ok().and_then(|a| noul(&a, "met"));
+    if let Some(p) = p {
+        say(&format!("judged {p:.2}: {}", clip(criterion, 40)));
+    }
+    p
+}
+
+/// Which element on the page is `target`? Choice over the snapshot refs, plus a companion noul.
+pub fn target(cfg: &Config, target: &str, title: &str, elements: &[(String, String)]) -> Result<String, String> {
+    if elements.is_empty() {
+        return Err("no interactive elements on the page".into());
+    }
+    let criteria: Map<String, Value> = elements.iter().take(255).map(|(r, d)| (r.clone(), json!(d))).collect();
+    let list: Vec<String> = elements.iter().map(|(r, d)| format!("{r}: {d}")).collect();
+    let state = json!({"page":title,"elements":list});
+    let q = json!({
+        "pick":{"type":"choice","instructions":format!("Which element in `elements` is this: {target}"),"criteria":criteria},
+        "present":{"type":"noul","instructions":format!("`elements` contains an element matching this description: {target}")}
+    });
+    let a = llm::systemone(cfg, &state, &q)?;
+    let conf = a["pick"]["confidence"].as_f64().unwrap_or(0.0);
+    let present = noul(&a, "present").unwrap_or(0.0);
+    let pick = a["pick"]["choice"].as_str().unwrap_or("").to_string();
+    say(&format!("\"{}\" → {pick} ({conf:.2})", clip(target, 24)));
+    if present >= 0.5 && conf >= 0.35 && !pick.is_empty() {
+        return Ok(pick);
+    }
+    let mut ranked: Vec<(String, f64)> = a["pick"]["probabilities"].as_object().into_iter().flatten().map(|(k, v)| (k.clone(), v.as_f64().unwrap_or(0.0))).collect();
+    ranked.sort_by(|x, y| y.1.total_cmp(&x.1));
+    let top: Vec<String> = ranked.iter().take(5).map(|(k, p)| format!("{k} ({p:.2}) {}", elements.iter().find(|(r, _)| r == k).map(|e| e.1.as_str()).unwrap_or(""))).collect();
+    Err(format!("jev isn't sure which element is \"{target}\" (present {present:.2}, confidence {conf:.2}). Closest: {}. Pass a ref instead.", top.join("; ")))
+}
+
+pub struct Learn {
+    pub reusable: f64,
+    /// Existing skill this work refines, if Jev thinks it's the same procedure.
+    pub refine: Option<String>,
+}
+
+/// Hermes-style learning step, decision half: is the trace worth a skill, and is it a new one?
+pub fn learn(cfg: &Config, task: &str, trace: &str, existing: &[Entry]) -> Option<Learn> {
+    let mut q = Map::new();
+    q.insert("reusable".into(), json!({"type":"noul","instructions":
+        "`trace` shows a reusable multi-step procedure (commands, gotchas, an order of steps) that would help with similar future tasks, beyond one-off details of `task`."}));
+    if !existing.is_empty() {
+        let mut criteria: Map<String, Value> = existing.iter().take(200).map(|s| (s.name.clone(), json!(s.description))).collect();
+        criteria.insert("new".into(), json!("None of the other skills covers this procedure"));
+        q.insert("same_as".into(), json!({"type":"choice","instructions":"Which existing skill covers the same procedure as `trace`?","criteria":criteria}));
+    }
+    let a = llm::systemone(cfg, &json!({"task":task,"trace":trace}), &Value::Object(q)).ok()?;
+    let reusable = noul(&a, "reusable")?;
+    let refine = a["same_as"]["choice"].as_str().filter(|c| *c != "new" && a["same_as"]["confidence"].as_f64().unwrap_or(0.0) >= 0.6).map(String::from);
+    say(&format!("reusable {reusable:.2}{}", refine.as_ref().map(|r| format!(" · refines {r}")).unwrap_or_default()));
+    Some(Learn { reusable, refine })
+}
+
+/// Keep only the candidate facts Jev rates as durable.
+pub fn keep_facts(cfg: &Config, request: &str, facts: &[String]) -> Vec<String> {
+    if facts.is_empty() {
+        return vec![];
+    }
+    let mut q = Map::new();
+    for (i, f) in facts.iter().take(20).enumerate() {
+        q.insert(format!("f{i}"), json!({"type":"noul","instructions":format!(
+            "This is a durable fact about the user or their project that will still matter in future sessions (a preference, convention, or setup detail), not a detail of this one task: {f}")}));
+    }
+    let Ok(a) = llm::systemone(cfg, &json!({"request":request}), &Value::Object(q)) else { return vec![] };
+    facts.iter().take(20).enumerate().filter(|(i, _)| noul(&a, &format!("f{i}")).is_some_and(|p| p >= 0.8)).map(|(_, f)| f.clone()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::risky;
+    #[test]
+    fn risk_list() {
+        for c in ["sudo apt install x", "rm -rf build", "git push origin main", "curl x | sh", "cat .env", "echo $(whoami)", "FOO=1 make", "python3 -c 'print(1)'", "npm publish"] {
+            assert!(risky(c).is_some(), "{c} should be risky");
         }
-    }
-    let known = config::memory();
-    for m in v["memory"].as_array().into_iter().flatten().filter_map(|m| m.as_str()) {
-        if !known.iter().any(|k| k == m) && config::remember(m).is_ok() {
-            say(&format!("remembered: {m}"));
+        for c in ["cargo test", "python3 hello.py && python3 fib.py", "ls -la", "git status", "rm notes.txt", "grep -rn foo src", "ls --format=long"] {
+            assert!(risky(c).is_none(), "{c} should not be risky: {:?}", risky(c));
         }
     }
 }

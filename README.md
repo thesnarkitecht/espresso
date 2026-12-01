@@ -3,123 +3,131 @@
     ) )
   ┌─────┐   espresso
   │     │┐  a light, strong agent CLI
-  └─────┘   jev does the grunt work
+  └─────┘   jev makes the calls
 ```
 
-**espresso** is a small Rust terminal agent for Linux (~7 MB, one binary) that runs any model on [OpenRouter](https://openrouter.ai), including the `openrouter/auto` decision model. Its main model is the *barista*. Next to it works **Jev**, a fast second agent that does the automation. Jev:
+**espresso** is a small Rust terminal agent for Linux (~7 MB, one binary). Two models work together:
 
-- chooses which memory, skills and tools go into the barista's system prompt
-- picks a super skill (a playbook) for the request
-- checks every shell command before it runs
-- drives the built-in headless browser
-- learns new skills from finished work, the way Hermes does
+- **The barista** is any LLM on [OpenRouter](https://openrouter.ai). It plans, writes code and runs tools.
+- **Jev** is [TypeSafe's](https://docs.typesafe.ai) *System One* decision model. Jev doesn't write text. It answers typed questions (yes/no, pick-one) with calibrated probabilities, and espresso's code acts on the numbers. Jev decides what context the barista gets, whether a command is safe, whether work is really done, which element to click, and what's worth learning.
 
 ## Install
 
 ```sh
 curl -fsSL https://git.snarkitecht.coffee/thesnarkitecht/espresso/raw/branch/main/install.sh | sh
-espresso setup     # two things: the barista's key and jev's key (can be the same)
+espresso setup     # an OpenRouter key for the barista + a TypeSafe key for jev
 espresso           # open the bar
 ```
 
-The GitHub mirror works too: `curl -fsSL https://raw.githubusercontent.com/thesnarkitecht/espresso/main/install.sh | sh`. To build from source: `cargo install --git https://git.snarkitecht.coffee/thesnarkitecht/espresso`
+The GitHub mirror works the same way: `curl -fsSL https://raw.githubusercontent.com/thesnarkitecht/espresso/main/install.sh | sh`. Prebuilt binaries cover Linux x86_64 and aarch64 (static musl). To build from source: `cargo install --git https://git.snarkitecht.coffee/thesnarkitecht/espresso`.
 
-Prebuilt binaries cover Linux x86_64 and aarch64 (static musl).
+Keys:
+
+- **OpenRouter:** [openrouter.ai/keys](https://openrouter.ai/keys).
+- **TypeSafe:** [console.typesafe.ai](https://console.typesafe.ai).
+
+Jev can also go through OpenRouter (`~typesafe/jev-latest`), in which case one key covers both models.
 
 ## The loop
 
 ```
- user prompt ──▶ jev pours: memory · skills · tools ─┐
-             └─▶ jev picks a super skill ────────────┼─▶ system prompt + style card ─▶ barista
-                                                     │        (core: read · write · edit · bash
- tool_search ◀── "all other tools" + skills library ─┘         + whatever jev poured)
-                                                                        │
-              ┌──── generate success criteria ("shots") ◀──────────────┘
+ user prompt ─▶ jev pours ── a noul per memory fact, skill and tool, plus a playbook choice ─┐
+                                                                                             ▼
+             system prompt = base + style card + super skill + poured skills/memory ─▶ barista
+                 core tools: read · write · edit · bash · tool_search  (+ tools jev poured)
+                                                                                             │
+              ┌──── barista writes success criteria ("shots") ◀──────────────────────────────┘
               ▼
-   pull the shot (tool calls) ──▶ taste it (review & fix bugs) ──▶ next shot ─┐
-              ▲     │ bash commands are vetted by jev: safe? yes / no         │
-              └─────────────────────────────────────────────────────────────┘
-                                         │
-                         jev distills ──▶ new / refined skills + memory
+   pull the shot (tool calls) ─▶ taste it (review & fix) ─▶ jev judges the evidence ─▶ next shot
+              │  every bash command: risk list, then jev: reversible? on-task? (both ≥ 0.9 to run)
+              ▼
+   jev: reusable procedure? new or a refinement? ─▶ barista writes the skill ─▶ jev keeps durable facts
 ```
 
-- **Core tools** are always on: `read`, `write`, `edit`, `bash`, `tool_search`. This minimal core is borrowed from Pi.
-- **Other tools** (`browse`, `fetch`, `remember`, `skill`) are switched on when Jev pours them in, or when the barista finds them with `tool_search`.
-- **Shots:** before working, the barista writes 1–5 verifiable success criteria. It completes each one with tool calls ("pulls" it), then reviews it ("tastes" it) by actually running and checking the result, fixing bugs until it passes.
-- **Command checks:** Jev reviews every shell command. It approves project-local work. Anything destructive, history-rewriting or outside the project needs your yes (`-y` / `/yolo` skips the checks).
-- **Browser:** built in. espresso drives Chrome over the DevTools protocol and uses your installed Chrome/Chromium, or downloads one to `~/.espresso/browser` on first use. Jev runs it as a sub-agent through the `browse` tool.
-- **Learning:** after a task with real tool work, Jev decides whether there's a reusable procedure. If so it writes `skills/<name>/SKILL.md`, rewrites a skill that turned out wrong, and saves durable facts to memory.
+- **Pour:** one fan-out System One request. It asks a yes/no question per memory fact, skill and extra tool, plus a choice over the super skills gated by "does this need a playbook?". Anything at 0.7 or above goes into the system prompt.
+- **Command safe? yes/no:** a static risk list (sudo, `rm -rf`, force pushes, publishes, deploys, secrets, nested shells) always comes to you. Everything else runs only when Jev rates it at 0.9 or above on both *reversible* and *serves the task*. Otherwise you get `run it? [y/N]`. When nobody is at the keyboard, the command is refused.
+- **Shots:** the barista writes 1–5 verifiable criteria, completes each one with tool calls ("pulls" it), then reviews it ("tastes" it). Jev reads the evidence and decides whether it actually passes, so the barista can't just declare victory.
+- **Browser:** built in. espresso drives Chrome directly over the DevTools protocol, using your Chrome/Chromium or fetching one on first use. The barista says *what* to click (`"the Sign in button"`) and Jev chooses the element on the page.
+- **Learning (Hermes-style):** after real work, Jev decides whether there's a reusable procedure and whether it refines an existing skill. The barista writes it to `skills/<name>/SKILL.md`, and Jev filters which facts are durable enough for memory.
 
 ## The bar
 
-The interactive mode is a chat. The conversation scrolls on top, with your messages highlighted and replies rendered as light markdown. Live panes sit underneath, and the chat bar is pinned to the bottom:
+It's a clean chat:
+
+- Your messages get a highlighted row.
+- Each tool call is a live line: a spinner with the command's output streaming beside it, settling to ✓ or ✗ with its timing.
+- Jev's decisions show as small `jev` badges.
+- Replies render as light markdown, typed out as they arrive.
+- The chat bar is pinned at the bottom. While it works, the status line cycles *brewing · caffeinating · dripping · energizing · drinking*.
 
 ```
  › add a --json flag to the export command
-  ▸ shots 2 criteria
-  ▸ read src/export.rs
-  ▸ edit src/export.rs
-╭─ terminal cargo test ───────────────╮╭─ jev ──────────────╮╭─ shots ────────────╮
-│running 7 tests                      ││poured 2 memory · …  ││● flag parses       │
-│test result: ok. 7 passed            ││✓ safe: cargo test   ││◐ output is json    │
-╰─────────────────────────────────────╯╰────────────────────╯╰────────────────────╯
-────────────────────────────────────────────────────────────────────────────────────
-☕ ›
- ◠ caffeinating… tasting
+
+   jev  playbook ship-it · skills testing · 2 memories
+
+  2 shots
+  ○ export accepts --json
+  ○ tests cover the json output
+
+  ◐ 1/2 export accepts --json
+    ✓ read   src/export.rs  0.0s
+    ✓ edit   src/export.rs  0.0s
+    ◝ bash   cargo test  running 12 tests…  3.1s
+────────────────────────────────────────────────────────────────────────
+☕ › working on it · ctrl-c stops
+ ◠ caffeinating…  pulling the shot · shot 1/2 · 3.4s
 ```
 
-While it works, the line under the input cycles *brewing · caffeinating · dripping · energizing · drinking*.
-
-`/logging` opens a **logs** pane that shows everything as it happens (model calls, tool calls, Jev's decisions). The same log is always written to `~/.espresso/espresso.log`. The panes turn off automatically when output is piped or the window is small, and `--no-tiles` turns them off by hand.
+Ctrl-C stops a run and keeps you in the bar. Typing `/` shows the commands, and Tab completes them. `/logging` opens terminal · jev · logs panes for when you want to see everything; the same log is always in `~/.espresso/espresso.log`.
 
 ## Models
 
-Any OpenRouter model id works. `espresso setup` gives you a menu and checks the id against OpenRouter's live model list. `espresso models <search>` lists ids with context size and price.
+Any OpenRouter model works for the barista. `espresso setup` gives you a menu and checks the id against OpenRouter's live model list. `espresso models <search>` lists models with context size and price.
 
-- `openrouter/auto` is OpenRouter's decision model: it picks a model for each request. The model it actually used shows in `/logging`.
-- `a,b,c` is a fallback chain: OpenRouter tries `a`, then `b`, then `c`.
-- Jev can use a separate key and endpoint (`jev_api_key`, `jev_base_url`), so a cheap, fast model can do the routing.
+- `typesafe/jev-router` has Jev pick the model and effort for each request.
+- `openrouter/auto` uses OpenRouter's auto router.
+- `a,b,c` is a fallback chain.
 
 ## Bundled skills
 
-These ship inside the binary and Jev pours them in when they're relevant.
+These ship inside the binary, and Jev pours them in when they're relevant.
 
 - **Skills:** git-commit, debugging, testing, code-review, web-research, refactor, onboarding, browser-automation
 - **Super skills:** ship-it, fix-it, deep-research
 
-To override one, drop a folder with the same name into `~/.espresso/skills/` or `./.espresso/skills/`.
+To override one, put a folder with the same name in `~/.espresso/skills/` or `./.espresso/skills/`.
 
 ## Usage
 
 ```
 espresso                 open the bar (interactive)
 espresso "task…"         pull one shot and exit (also reads stdin)
-espresso setup           set barista + jev keys/models and starter files
-espresso doctor          check keys, models and browser
+espresso setup           keys and models for the barista and jev
+espresso doctor          check keys, both models and the browser
 espresso skills          list the skills library
 espresso memory          show what espresso remembers
-espresso models [query]  browse OpenRouter models (ids, context, price)
+espresso models [query]  list OpenRouter models (ids, context, price)
 espresso update          update to the latest release
 
--m, --model <id>   barista model (default anthropic/claude-sonnet-5.5; openrouter/auto, or a,b,c fallbacks)
--j, --jev <id>     jev model     (default google/gemini-3.8-flash)
--y, --yolo         skip jev's command checks
+-m, --model <id>   barista model (default anthropic/claude-sonnet-5.5)
+-j, --jev <id>     jev model     (default jev-latest; pin e.g. jev-1.14.0)
+-y, --yolo         skip jev's command vetting
     --no-tiles     plain output
 ```
 
-Commands in the bar: `/logging` `/yolo` `/model [id]` `/jev [id]` `/skills` `/memory` `/clear` `/exit`.
+Commands in the bar: `/help` `/clear` `/model [id]` `/jev [id]` `/yolo` `/skills` `/memory` `/logging` `/exit`.
 
 ## Your files (`~/.espresso`, overridable per project in `./.espresso`)
 
 | path | what |
 |---|---|
-| `config.json` | `api_key`, `model`, `jev_api_key`, `jev_model`, `base_url`, `jev_base_url` |
+| `config.json` | `api_key`, `model`, `base_url` (barista) · `jev_api_key`, `jev_model`, `jev_base_url` (jev) |
 | `style.md` | the style card: house voice for the barista |
 | `memory.md` | one fact per `- ` line |
-| `skills/<name>/SKILL.md` | skills Jev can pour in. Frontmatter `name` and `description`. Extra files in the folder are listed for the model to read |
+| `skills/<name>/SKILL.md` | skills Jev can pour in. Frontmatter `name` and `description`. Extra files in the folder are listed for the model |
 | `super-skills/<name>/SKILL.md` | playbooks. Jev picks at most one per request |
 
-`AGENTS.md` / `ESPRESSO.md` in the working directory are added to the system prompt. Environment overrides: `OPENROUTER_API_KEY`, `ESPRESSO_MODEL`, `ESPRESSO_JEV_MODEL`, `ESPRESSO_JEV_API_KEY`, `ESPRESSO_HOME`, `ESPRESSO_CHROME`. Any OpenAI-compatible endpoint works through `base_url`.
+`AGENTS.md` / `ESPRESSO.md` in the working directory are added to the system prompt. Environment overrides: `OPENROUTER_API_KEY`, `TYPESAFE_API_KEY`, `ESPRESSO_MODEL`, `ESPRESSO_JEV_MODEL`, `ESPRESSO_JEV_BASE_URL`, `ESPRESSO_HOME`, `ESPRESSO_CHROME`.
 
 ## License
 

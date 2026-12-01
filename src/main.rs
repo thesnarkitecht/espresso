@@ -9,8 +9,51 @@ mod ui;
 
 use config::Config;
 use std::io::{IsTerminal, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+static BUSY: AtomicBool = AtomicBool::new(false);
+
+const CMDS: &[(&str, &str)] = &[
+    ("/help", "what's on the menu"),
+    ("/clear", "fresh cup"),
+    ("/model", "show or set the barista"),
+    ("/jev", "show or set jev's model"),
+    ("/yolo", "toggle command vetting"),
+    ("/skills", "list the skills library"),
+    ("/memory", "what espresso remembers"),
+    ("/logging", "show terminal · jev · logs panes"),
+    ("/exit", "leave"),
+];
+
+/// Line-editor helper: grey inline hints and tab completion for slash commands.
+struct Bar;
+impl rustyline::completion::Completer for Bar {
+    type Candidate = String;
+    fn complete(&self, line: &str, pos: usize, _: &rustyline::Context<'_>) -> rustyline::Result<(usize, Vec<String>)> {
+        let head = &line[..pos];
+        if !head.starts_with('/') || head.contains(' ') {
+            return Ok((pos, vec![]));
+        }
+        Ok((0, CMDS.iter().filter(|(c, _)| c.starts_with(head)).map(|(c, _)| format!("{c} ")).collect()))
+    }
+}
+impl rustyline::hint::Hinter for Bar {
+    type Hint = String;
+    fn hint(&self, line: &str, pos: usize, _: &rustyline::Context<'_>) -> Option<String> {
+        if pos < line.len() || !line.starts_with('/') || line.contains(' ') {
+            return None;
+        }
+        CMDS.iter().find(|(c, _)| c.starts_with(line)).map(|(c, d)| format!("{}  {d}", &c[line.len()..]))
+    }
+}
+impl rustyline::highlight::Highlighter for Bar {
+    fn highlight_hint<'h>(&self, hint: &'h str) -> std::borrow::Cow<'h, str> {
+        std::borrow::Cow::Owned(format!("\x1b[2m{hint}\x1b[0m"))
+    }
+}
+impl rustyline::validate::Validator for Bar {}
+impl rustyline::Helper for Bar {}
 const REPO: &str = "thesnarkitecht/espresso";
 
 fn help() {
@@ -30,12 +73,12 @@ fn help() {
 {}
   -m, --model <id>         barista model   (default anthropic/claude-sonnet-5.5)
                            openrouter/auto lets OpenRouter decide · a,b,c = fallbacks
-  -j, --jev <id>           jev model       (default google/gemini-3.8-flash)
+  -j, --jev <id>           jev model       (default jev-latest, TypeSafe System One)
   -y, --yolo               skip jev's command vetting
       --no-tiles           plain output, no live panes
 
 {}
-  /logging  toggle the logs pane     /yolo     toggle vetting
+  /logging  show terminal·jev·logs   /yolo     toggle vetting
   /model    show or set the model    /jev      show or set jev's model
   /skills   list skills              /memory   show memory
   /clear    fresh cup                /exit     leave
@@ -59,18 +102,25 @@ fn banner(cfg: &Config) {
     ui::steam(&[
         format!("{}   {} {}", ui::roast("  ┌─────┐"), ui::bold("espresso"), ui::dim(VERSION)),
         format!("{}   {} {}  {} {}", ui::roast("  │     │┐"), ui::dim("barista"), ui::crema(&cfg.model), ui::dim("jev"), ui::crema(&cfg.jev_model)),
-        format!("{}   {}", ui::roast("  └─────┘"), ui::dim(&format!("{cwd} · {skills} skills · /help"))),
+        format!("{}   {}", ui::roast("  └─────┘"), ui::dim(&format!("{cwd} · {skills} skills"))),
     ]);
-    eprintln!();
+    let tip = |t: &str| format!("{} {}", ui::roast("›"), ui::dim(t));
+    eprintln!("\n  {}   {}   {}   {}\n", ui::dim("try"), tip("fix the failing test"), tip("add a --json flag to export"), tip("/help"));
 }
 
 fn main() {
-    // leave the terminal sane if interrupted mid-brew
-    let _ = ctrlc::set_handler(|| {
+    // Ctrl-C while brewing stops the request; again (or when idle) leaves, terminal restored.
+    let r = ctrlc::set_handler(|| {
+        if BUSY.load(Ordering::Relaxed) && !ui::CANCEL.swap(true, Ordering::Relaxed) {
+            return;
+        }
         tiles::disable();
-        eprintln!("\n{}", ui::dim("interrupted."));
+        eprintln!("\n{}", ui::dim("  see you next cup."));
         std::process::exit(130);
     });
+    if let Err(e) = r {
+        tiles::log(&format!("ctrl-c handler not installed: {e}"));
+    }
     let mut cfg = Config::load();
     let mut words: Vec<String> = Vec::new();
     let mut args = std::env::args().skip(1);
@@ -127,10 +177,11 @@ fn main() {
 
 fn repl(mut s: agent::Session) {
     banner(&s.cfg);
-    let mut rl = match rustyline::DefaultEditor::new() {
+    let mut rl = match rustyline::Editor::<Bar, rustyline::history::DefaultHistory>::new() {
         Ok(r) => r,
         Err(e) => return ui::warn(&e.to_string()),
     };
+    rl.set_helper(Some(Bar));
     let hist = config::home().join("history");
     let _ = rl.load_history(&hist);
     let prompt = if std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none() { "\x1b[38;5;130m☕ ›\x1b[0m " } else { "☕ › " };
@@ -169,10 +220,10 @@ fn repl(mut s: agent::Session) {
             }
             "/logging" | "/logs" => {
                 if !tiles::on() {
-                    ui::note("tiles are off (small or non-tty terminal) — logs are in ~/.espresso/espresso.log");
+                    ui::note("no room for panes here — the log is at ~/.espresso/espresso.log");
                 } else {
-                    let v = tiles::toggle_logs();
-                    ui::note(if v { "logs pane open." } else { "logs pane closed." });
+                    let v = tiles::toggle_panes();
+                    ui::note(if v { "panes in: terminal · jev · logs  (/logging again to hide)" } else { "panes out." });
                 }
             }
             "/yolo" => {
@@ -192,7 +243,15 @@ fn repl(mut s: agent::Session) {
             "/skills" => list_skills(),
             "/memory" => show_memory(),
             c if c.starts_with('/') => ui::warn(&format!("unknown command {c} — try /help")),
-            _ => s.run(line),
+            _ => {
+                BUSY.store(true, Ordering::Relaxed);
+                ui::keys_begin();
+                tiles::busy(true);
+                s.run(line);
+                tiles::busy(false);
+                ui::keys_end();
+                BUSY.store(false, Ordering::Relaxed);
+            }
         }
     }
     tiles::disable();
@@ -201,7 +260,7 @@ fn repl(mut s: agent::Session) {
 fn hint(cfg: &Config) -> String {
     let short = |m: &str| m.rsplit('/').next().unwrap_or(m).to_string();
     format!(
-        "barista {} · jev {}{} · /help · /logging · /clear · ctrl-d leaves",
+        "barista {} · jev {}{} · /help · /clear · ctrl-d leaves",
         short(&cfg.model),
         short(&cfg.jev_model),
         if cfg.yolo { " · yolo" } else { "" }
@@ -249,19 +308,35 @@ fn setup() {
     let path = config::file();
     let mut v: serde_json::Value = std::fs::read_to_string(&path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(serde_json::json!({}));
     let cur = Config::load();
-    eprintln!("\n{}  {}\n", ui::bold("espresso setup"), ui::dim("enter keeps the [current] value · keys from openrouter.ai/keys"));
-    let mut set = |k: &str, val: String| {
+    eprintln!("\n  {}  {}\n", ui::bold("espresso setup"), ui::dim("enter keeps the [current] value"));
+    fn set(v: &mut serde_json::Value, k: &str, val: String) {
         if !val.is_empty() {
             v[k] = val.into();
         }
-    };
-    eprintln!("{}", ui::roast("barista — does the work"));
-    set("api_key", ask("API key:", &cur.api_key, true));
-    set("model", pick_model(&cur, &cur.model, BARISTA_PICKS));
-    eprintln!("{}", ui::roast("jev — routes context, vets commands, browses, learns skills"));
-    let jk = ask("API key (enter = same as barista):", &cur.jev_api_key, true);
-    set("jev_api_key", jk);
-    set("jev_model", pick_model(&cur, &cur.jev_model, JEV_PICKS));
+    }
+    eprintln!("  {} {}", ui::badge("1"), ui::roast("barista — the LLM that does the work (OpenRouter · openrouter.ai/keys)"));
+    set(&mut v, "api_key", ask("OpenRouter key:", &cur.api_key, true));
+    set(&mut v, "model", pick_model(&cur, &cur.model, BARISTA_PICKS));
+    eprintln!("\n  {} {}", ui::badge("2"), ui::roast("jev — TypeSafe's System One decision model: routes context, vets commands, judges, learns"));
+    eprintln!("    {} {} {}", ui::green("1"), ui::crema("TypeSafe directly"), ui::dim("key from console.typesafe.ai (default)"));
+    eprintln!("    {} {} {}", ui::roast("2"), ui::crema("through OpenRouter"), ui::dim("reuses the key above"));
+    let via_or = cur.jev_base_url.trim_end_matches('/') == config::OPENROUTER;
+    let pick = ask("jev via:", if via_or { "2" } else { "1" }, false);
+    let via_or = if pick.is_empty() { via_or } else { pick == "2" };
+    if via_or {
+        v["jev_base_url"] = config::OPENROUTER.into();
+        v["jev_api_key"] = "".into();
+        let m = ask("jev model:", if cur.jev_model.starts_with("~typesafe/") || cur.jev_model.starts_with("typesafe/") { &cur.jev_model } else { "~typesafe/jev-latest" }, false);
+        v["jev_model"] = if m.is_empty() { if cur.jev_model.contains("typesafe/") { cur.jev_model.clone() } else { "~typesafe/jev-latest".into() } } else { m }.into();
+    } else {
+        v["jev_base_url"] = config::TYPESAFE.into();
+        set(&mut v, "jev_api_key", ask("TypeSafe key:", &cur.jev_api_key, true));
+        let m = ask("jev model (jev-latest, or pin e.g. jev-1.14.0):", if cur.jev_model.contains("typesafe/") { "jev-latest" } else { &cur.jev_model }, false);
+        v["jev_model"] = if m.is_empty() { if cur.jev_model.contains("typesafe/") { "jev-latest".into() } else { cur.jev_model.clone() } } else { m }.into();
+        if v["jev_api_key"].as_str().unwrap_or("").is_empty() && std::env::var("TYPESAFE_API_KEY").is_err() {
+            ui::warn("no TypeSafe key yet — jev will be skipped until you add one (espresso setup)");
+        }
+    }
     if v["api_key"].as_str().unwrap_or("").is_empty() {
         return ui::warn("a barista API key is required.");
     }
@@ -286,17 +361,12 @@ fn setup() {
 
 const BARISTA_PICKS: &[(&str, &str)] = &[
     ("anthropic/claude-sonnet-5.5", "strong all-round coder (default)"),
-    ("openrouter/auto", "decision model: OpenRouter picks the best model per request"),
+    ("typesafe/jev-router", "decision model: Jev picks the model + effort per request"),
+    ("openrouter/auto", "OpenRouter's auto router picks per request"),
     ("anthropic/claude-opus-5.5", "strongest, pricier"),
     ("openai/gpt-5.5", "OpenAI flagship"),
     ("moonshotai/kimi-k3", "open-weights, cheap"),
     ("deepseek/deepseek-v4-pro", "open-weights, cheap"),
-];
-const JEV_PICKS: &[(&str, &str)] = &[
-    ("google/gemini-3.8-flash", "fast + cheap, good at routing (default)"),
-    ("anthropic/claude-haiku-5.5", "fast, careful"),
-    ("deepseek/deepseek-v4.1-flash", "very cheap"),
-    ("openrouter/auto", "decision model: OpenRouter picks per request"),
 ];
 
 /// Number from the menu, a model id (checked against OpenRouter), "a,b" fallbacks, or enter to keep.
@@ -354,17 +424,23 @@ fn list_models(cfg: &Config, query: &str) {
 fn doctor(cfg: &Config) {
     let ok = |b: bool, s: &str| eprintln!("  {} {s}", if b { ui::green("✓") } else { ui::red("✗") });
     ok(!cfg.api_key.is_empty(), "barista key");
-    ok(true, if cfg.jev_api_key.is_empty() { "jev key (sharing barista's)" } else { "jev key" });
+    ok(!llm::jev_key(cfg).is_empty(), "jev key");
     if !cfg.api_key.is_empty() {
-        for (who, w, m) in [("barista", llm::Who::Barista, &cfg.model), ("jev", llm::Who::Jev, &cfg.jev_model)] {
-            let r = llm::chat(cfg, w, &[serde_json::json!({"role":"user","content":"Reply with: ok"})], None);
-            ok(r.is_ok(), &format!("{who} {m} {}", r.err().unwrap_or_default()));
+        let r = llm::chat(cfg, &[serde_json::json!({"role":"user","content":"Reply with: ok"})], None);
+        ok(r.is_ok(), &format!("barista {} {}", cfg.model, r.err().unwrap_or_default()));
+    }
+    {
+        let t = std::time::Instant::now();
+        let r = llm::systemone(cfg, &serde_json::json!("espresso is a coffee drink."), &serde_json::json!({"q":{"type":"noul","instructions":"`state` is about coffee."}}));
+        match r {
+            Ok(a) => ok(true, &format!("jev {} via {} · noul {} in {}", cfg.jev_model, cfg.jev_base_url, a["q"]["noul"], ui::secs(t.elapsed()))),
+            Err(e) => ok(false, &format!("jev {} via {} {e}", cfg.jev_model, cfg.jev_base_url)),
         }
     }
     let chrome = std::env::var("ESPRESSO_CHROME").ok().map(Into::into).or_else(|| headless_chrome::browser::default_executable().ok());
     match chrome {
         Some(p) => ok(true, &format!("browser {}", p.display())),
-        None => eprintln!("  {} browser: none installed — jev will fetch Chromium on first browse", ui::crema("~")),
+        None => eprintln!("  {} browser: none installed — espresso fetches Chromium on first use", ui::crema("~")),
     }
     ok(true, &format!("home {}", config::home().display()));
     ok(true, &format!("{} skills · {} super skills · {} memories", config::library("skills").len(), config::library("super-skills").len(), config::memory().len()));

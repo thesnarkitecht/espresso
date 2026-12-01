@@ -13,27 +13,9 @@ fn agent() -> &'static ureq::Agent {
     })
 }
 
-#[derive(Clone, Copy)]
-pub enum Who {
-    Barista,
-    Jev,
-}
-
-/// (model, key, base url) for the caller; Jev falls back to the barista's key/endpoint.
-fn route(cfg: &Config, who: Who) -> (&str, &str, &str) {
-    match who {
-        Who::Barista => (&cfg.model, &cfg.api_key, &cfg.base_url),
-        Who::Jev => (
-            &cfg.jev_model,
-            if cfg.jev_api_key.is_empty() { &cfg.api_key } else { &cfg.jev_api_key },
-            if cfg.jev_base_url.is_empty() { &cfg.base_url } else { &cfg.jev_base_url },
-        ),
-    }
-}
-
 /// One OpenAI-compatible chat completion. Returns the assistant message object.
-pub fn chat(cfg: &Config, who: Who, messages: &[Value], tools: Option<&Value>) -> Result<Value, String> {
-    let (model, key, base) = route(cfg, who);
+pub fn chat(cfg: &Config, messages: &[Value], tools: Option<&Value>) -> Result<Value, String> {
+    let (model, key, base) = (cfg.model.as_str(), cfg.api_key.as_str(), cfg.base_url.as_str());
     if key.is_empty() {
         return Err("no API key — run `espresso setup`".into());
     }
@@ -93,9 +75,9 @@ pub fn chat(cfg: &Config, who: Who, messages: &[Value], tools: Option<&Value>) -
 }
 
 /// Ask a model for JSON; extracts the outermost {...} so chatty models still parse.
-pub fn json(cfg: &Config, who: Who, system: &str, user: &str) -> Result<Value, String> {
+pub fn json(cfg: &Config, system: &str, user: &str) -> Result<Value, String> {
     let msgs = [json!({"role":"system","content":system}), json!({"role":"user","content":user})];
-    let m = chat(cfg, who, &msgs, None)?;
+    let m = chat(cfg, &msgs, None)?;
     parse_json(m["content"].as_str().unwrap_or(""))
 }
 
@@ -115,6 +97,44 @@ mod tests {
         assert_eq!(v["safe"], true);
         assert!(super::parse_json("nope").is_err());
     }
+}
+
+/// Jev's key: its own, or the barista's when Jev is reached through the same endpoint (OpenRouter).
+pub fn jev_key(cfg: &Config) -> &str {
+    if cfg.jev_api_key.is_empty() && cfg.jev_base_url.trim_end_matches('/') == cfg.base_url.trim_end_matches('/') {
+        &cfg.api_key
+    } else {
+        &cfg.jev_api_key
+    }
+}
+
+/// System One: typed questions about `state` → answers keyed by question name.
+pub fn systemone(cfg: &Config, state: &Value, questions: &Value) -> Result<Value, String> {
+    let key = jev_key(cfg);
+    if key.is_empty() {
+        return Err("no TypeSafe key — run `espresso setup`".into());
+    }
+    let n = questions.as_object().map_or(0, |q| q.len());
+    let url = format!("{}/systemone", cfg.jev_base_url.trim_end_matches('/'));
+    let body = json!({"model": cfg.jev_model, "state": state, "questions": questions});
+    let t = std::time::Instant::now();
+    let mut last = String::new();
+    for attempt in 0..2 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(800));
+        }
+        match agent().post(&url).timeout(Duration::from_secs(30)).set("Authorization", &format!("Bearer {key}")).send_json(&body) {
+            Ok(r) => {
+                let v: Value = r.into_json().map_err(|e| e.to_string())?;
+                crate::tiles::log(&format!("jev ← {n} answers in {}ms ({} in tok)", t.elapsed().as_millis(), v["usage"]["input_tokens"]));
+                return v.get("answers").filter(|a| a.is_object()).cloned().ok_or_else(|| format!("jev: no answers in {v}"));
+            }
+            Err(ureq::Error::Status(code, r)) if code == 429 || code >= 500 => last = format!("jev: HTTP {code} {}", r.into_string().unwrap_or_default()),
+            Err(ureq::Error::Status(code, r)) => return Err(format!("jev: HTTP {code} {}", r.into_string().unwrap_or_default())),
+            Err(e) => last = format!("jev: {e}"),
+        }
+    }
+    Err(last)
 }
 
 /// OpenRouter's public model list: [{id, name, context_length, pricing{prompt, completion}}].

@@ -1,7 +1,8 @@
-//! The built-in headless browser Jev drives. Talks CDP straight to Chrome — no external CLI.
+//! The built-in headless browser. Talks CDP straight to Chrome — no external CLI.
+//! The barista says what to click ("the sign-in button"); Jev picks which element that is.
 //! Uses system Chrome/Chromium if present, otherwise fetches one into ~/.espresso/browser on first use.
 use headless_chrome::{protocol::cdp::Page::CaptureScreenshotFormatOption, Browser, FetcherOptions, LaunchOptions, Tab};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -56,6 +57,37 @@ const SNAPSHOT_JS: &str = r#"(() => {
   return `title: ${document.title}\nurl: ${location.href}\n\n## elements\n${out.join('\n')}\n\n## text\n${text}`;
 })()"#;
 
+/// Re-tags interactive elements and returns them as JSON for Jev to choose from.
+const ELEMENTS_JS: &str = r#"(() => {
+  const sel = 'a[href],button,input,textarea,select,[role=button],[role=link],[role=tab],[role=checkbox],[contenteditable=true]';
+  const els = []; let n = 0;
+  document.querySelectorAll('[data-esp]').forEach(e => e.removeAttribute('data-esp'));
+  for (const e of document.querySelectorAll(sel)) {
+    const r = e.getBoundingClientRect();
+    if (!r.width || !r.height || getComputedStyle(e).visibility === 'hidden') continue;
+    e.setAttribute('data-esp', ++n);
+    const label = (e.innerText || e.value || e.placeholder || e.getAttribute('aria-label') || e.title || e.name || '').trim().replace(/\s+/g,' ').slice(0,80);
+    els.push([String(n), `${e.tagName.toLowerCase()}${e.type ? '[' + e.type + ']' : ''} ${label}`.trim()]);
+    if (n >= 150) break;
+  }
+  return JSON.stringify({title: document.title, els});
+})()"#;
+
+/// Jev's element picker: (target description, page title, [(ref, description)]) → ref.
+pub type Resolve<'a> = &'a dyn Fn(&str, &str, &[(String, String)]) -> Result<String, String>;
+
+/// The element selector for an action: an explicit `ref`, or a `target` Jev resolves.
+fn element(t: &Tab, a: &Value, resolve: Resolve) -> Result<String, String> {
+    if !a["ref"].is_null() {
+        return Ok(by_ref(&a["ref"]));
+    }
+    let target = a["target"].as_str().ok_or("click/type need a `target` description or a `ref`")?;
+    let v: Value = serde_json::from_str(&eval(t, ELEMENTS_JS)?).map_err(s)?;
+    let els: Vec<(String, String)> = v["els"].as_array().into_iter().flatten().filter_map(|e| Some((e[0].as_str()?.to_string(), e[1].as_str()?.to_string()))).collect();
+    let r = resolve(target, v["title"].as_str().unwrap_or(""), &els)?;
+    Ok(by_ref(&json!(r)))
+}
+
 fn eval(t: &Tab, js: &str) -> Result<String, String> {
     let r = t.evaluate(js, true).map_err(|e| e.to_string())?;
     Ok(match r.value {
@@ -71,7 +103,7 @@ fn by_ref(r: &Value) -> String {
 }
 
 /// Execute one browser action. `a` is the tool-call args.
-pub fn act(a: &Value) -> Result<String, String> {
+pub fn act(a: &Value, resolve: Resolve) -> Result<String, String> {
     let action = a["action"].as_str().unwrap_or("snapshot");
     if action == "close" {
         *SESSION.lock().unwrap() = None;
@@ -88,11 +120,11 @@ pub fn act(a: &Value) -> Result<String, String> {
             t.wait_until_navigated().map_err(s)?;
         }
         "click" => {
-            t.find_element(&by_ref(&a["ref"])).map_err(s)?.click().map_err(s)?;
+            t.find_element(&element(&t, a, resolve)?).map_err(s)?.click().map_err(s)?;
             std::thread::sleep(Duration::from_millis(800));
         }
         "type" => {
-            let el = t.find_element(&by_ref(&a["ref"])).map_err(s)?;
+            let el = t.find_element(&element(&t, a, resolve)?).map_err(s)?;
             el.click().map_err(s)?;
             // clear existing value first so "type" means "set"
             let _ = el.call_js_fn("function(){ if ('value' in this) this.value=''; }", vec![], false);
@@ -139,11 +171,16 @@ mod tests {
             return;
         }
         let page = "data:text/html,<input id=q placeholder=search><button onclick=\"document.title='got '+q.value\">go</button>";
-        let snap = super::act(&serde_json::json!({"action":"open","url":page})).unwrap();
+        // stand-in for Jev: pick the element whose description contains the target's first word
+        let pick = |target: &str, _: &str, els: &[(String, String)]| -> Result<String, String> {
+            let w = target.split_whitespace().next().unwrap_or("");
+            els.iter().find(|(_, d)| d.contains(w)).map(|(r, _)| r.clone()).ok_or("none".into())
+        };
+        let snap = super::act(&serde_json::json!({"action":"open","url":page}), &pick).unwrap();
         assert!(snap.contains("[1] input[text] search"), "{snap}");
-        super::act(&serde_json::json!({"action":"type","ref":1,"text":"crema"})).unwrap();
-        let after = super::act(&serde_json::json!({"action":"click","ref":2})).unwrap();
+        super::act(&serde_json::json!({"action":"type","target":"search box","text":"crema"}), &pick).unwrap();
+        let after = super::act(&serde_json::json!({"action":"click","target":"go button"}), &pick).unwrap();
         assert!(after.contains("title: got crema"), "{after}");
-        super::act(&serde_json::json!({"action":"close"})).unwrap();
+        super::act(&serde_json::json!({"action":"close"}), &pick).unwrap();
     }
 }

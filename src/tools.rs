@@ -1,4 +1,4 @@
-use crate::{config, config::Config, jev, tiles, ui};
+use crate::{browser, config, config::Config, jev, tiles, ui};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader};
@@ -21,10 +21,15 @@ pub fn catalog() -> Vec<Value> {
         tool("read", "Read a text file. Returns numbered lines.", json!({"path":{"type":"string"},"offset":{"type":"integer","description":"1-based start line"},"limit":{"type":"integer"}}), &["path"]),
         tool("write", "Create or overwrite a file with content. Creates parent dirs.", json!({"path":{"type":"string"},"content":{"type":"string"}}), &["path","content"]),
         tool("edit", "Replace an exact, unique string in a file.", json!({"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}}), &["path","old","new"]),
-        tool("bash", "Run a shell command in the working directory. Output streams to the user's terminal pane.", json!({"command":{"type":"string"},"timeout":{"type":"integer","description":"seconds, default 300"}}), &["command"]),
+        tool("bash", "Run a shell command in the working directory. Jev vets every command; risky ones need the user's yes.", json!({"command":{"type":"string"},"timeout":{"type":"integer","description":"seconds, default 300"}}), &["command"]),
         tool("tool_search", "Find and enable extra tools (and list matching skills) by keyword, e.g. 'browser', 'web', 'memory'.", json!({"query":{"type":"string"}}), &["query"]),
-        tool("browse", "Hand a web task to Jev, who drives the built-in headless browser (navigate, click, type, read pages, screenshots) and reports back. Use for anything needing a real browser.", json!({"task":{"type":"string"}}), &["task"]),
-        tool("fetch", "HTTP GET a URL and return the body as text (no JS). Faster than browse for plain pages/APIs.", json!({"url":{"type":"string"}}), &["url"]),
+        tool("browser", "Drive the built-in headless browser (real Chrome, runs JS). Actions return a snapshot: page text plus interactive elements. \
+For click/type, describe the element in `target` (e.g. \"the search box\", \"Sign in button\") and Jev picks it; or pass a `ref` from the snapshot.",
+            json!({"action":{"type":"string","enum":["open","snapshot","click","type","key","scroll","back","eval","screenshot","close"]},
+                   "url":{"type":"string"},"target":{"type":"string","description":"plain description of the element to click/type into"},
+                   "ref":{"type":"integer"},"text":{"type":"string"},"submit":{"type":"boolean","description":"press Enter after typing"},
+                   "key":{"type":"string"},"js":{"type":"string"},"path":{"type":"string","description":"screenshot file"}}), &["action"]),
+        tool("fetch", "HTTP GET a URL and return the body as text (no JS). Faster than the browser for plain pages/APIs.", json!({"url":{"type":"string"}}), &["url"]),
         tool("remember", "Save a durable fact about the user or project to memory for future sessions.", json!({"note":{"type":"string"}}), &["note"]),
         tool("skill", "Load the full text of a skill from the skills library by name.", json!({"name":{"type":"string"}}), &["name"]),
     ]
@@ -52,7 +57,8 @@ pub struct Ctx<'a> {
     pub active: &'a mut BTreeSet<String>,
 }
 
-pub fn exec(ctx: &mut Ctx, name: &str, a: &Value) -> String {
+/// Run a tool. Returns its output and whether it succeeded.
+pub fn exec(ctx: &mut Ctx, name: &str, a: &Value) -> (String, bool) {
     let s = |k: &str| a[k].as_str().unwrap_or("").to_string();
     let r: Result<String, String> = match name {
         "read" => std::fs::read_to_string(s("path")).map_err(|e| e.to_string()).map(|t| {
@@ -68,9 +74,12 @@ pub fn exec(ctx: &mut Ctx, name: &str, a: &Value) -> String {
             std::fs::write(p, s("content")).map(|_| format!("wrote {} bytes to {}", s("content").len(), p.display())).map_err(|e| e.to_string())
         }
         "edit" => edit(&s("path"), &s("old"), &s("new")),
-        "bash" => bash(ctx.cfg, &s("command"), a["timeout"].as_u64().unwrap_or(300)),
+        "bash" => bash(&s("command"), a["timeout"].as_u64().unwrap_or(300)),
         "tool_search" => Ok(search(ctx.active, &s("query"))),
-        "browse" => jev::browse(ctx.cfg, &s("task")),
+        "browser" => {
+            let cfg = ctx.cfg;
+            browser::act(a, &|target, title, els| jev::target(cfg, target, title, els))
+        }
         "fetch" => crate::llm::get(&s("url")).map(clip),
         "remember" => config::remember(&s("note")).map(|_| "remembered".into()).map_err(|e| e.to_string()),
         "skill" => config::library("skills").into_iter().find(|e| e.name == s("name")).map(|e| {
@@ -80,8 +89,12 @@ pub fn exec(ctx: &mut Ctx, name: &str, a: &Value) -> String {
         _ => Err(format!("unknown tool {name}")),
     };
     match r {
-        Ok(o) => clip(o),
-        Err(e) => format!("error: {e}"),
+        // bash reports its own exit code
+        Ok(o) => {
+            let ok = name != "bash" || o.ends_with("[exit 0]");
+            (clip(o), ok)
+        }
+        Err(e) => (format!("error: {e}"), false),
     }
 }
 
@@ -121,14 +134,8 @@ fn search(active: &mut BTreeSet<String>, q: &str) -> String {
     }
 }
 
-/// Runs a shell command after Jev vets it, streaming output into the terminal tile.
-pub fn bash(cfg: &Config, cmd: &str, timeout: u64) -> Result<String, String> {
-    if !cfg.yolo {
-        let (safe, why) = jev::vet(cfg, cmd);
-        if !safe && !ui::confirm(&format!("jev flagged `{cmd}` — {why}. run it?")) {
-            return Err(format!("blocked by jev: {why}. Find a safer approach or ask the user."));
-        }
-    }
+/// Runs a shell command (already vetted by the caller), streaming output to the live line and terminal pane.
+pub fn bash(cmd: &str, timeout: u64) -> Result<String, String> {
     tiles::term_start(cmd);
     let mut child = Command::new("sh")
         .arg("-c")
@@ -156,6 +163,7 @@ pub fn bash(cfg: &Config, cmd: &str, timeout: u64) -> Result<String, String> {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(line) => {
                 tiles::term_line(&line);
+                ui::live(&line);
                 out.push_str(&line);
                 out.push('\n');
                 if out.len() > MAX_OUT * 4 {
@@ -165,7 +173,7 @@ pub fn bash(cfg: &Config, cmd: &str, timeout: u64) -> Result<String, String> {
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             Err(_) => {}
         }
-        if !killed && start.elapsed().as_secs() > timeout {
+        if !killed && (start.elapsed().as_secs() > timeout || ui::cancelled()) {
             let _ = child.kill();
             killed = true;
         }
@@ -177,7 +185,7 @@ pub fn bash(cfg: &Config, cmd: &str, timeout: u64) -> Result<String, String> {
     let code = status.code().map(|c| c.to_string()).unwrap_or("signal".into());
     tiles::term_line(&format!("── exit {code}"));
     if killed {
-        out.push_str(&format!("\n[killed after {timeout}s]"));
+        out.push_str(&if ui::cancelled() { "\n[stopped by the user]".to_string() } else { format!("\n[killed after {timeout}s]") });
     }
     Ok(format!("{out}[exit {code}]"))
 }
@@ -197,13 +205,12 @@ mod tests {
     #[test]
     fn search_enables_tools() {
         let mut a = BTreeSet::new();
-        assert!(search(&mut a, "browser").contains("browse"));
-        assert!(a.contains("browse"));
+        assert!(search(&mut a, "browser").contains("browser"));
+        assert!(a.contains("browser"));
     }
     #[test]
-    fn bash_runs_with_yolo() {
-        let cfg = Config { api_key: String::new(), base_url: String::new(), model: String::new(), jev_model: String::new(), jev_api_key: String::new(), jev_base_url: String::new(), yolo: true };
-        let o = bash(&cfg, "echo hi; echo err >&2; exit 3", 10).unwrap();
+    fn bash_captures_both_streams_and_exit() {
+        let o = bash("echo hi; echo err >&2; exit 3", 10).unwrap();
         assert!(o.contains("hi") && o.contains("err") && o.contains("[exit 3]"));
     }
 }

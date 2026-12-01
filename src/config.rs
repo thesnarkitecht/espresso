@@ -6,13 +6,17 @@ pub struct Config {
     pub base_url: String,
     /// The main model ("barista") that does the work.
     pub model: String,
-    /// Jev: the fast helper model that routes context, vets commands, drives the browser and writes skills.
+    /// Jev: TypeSafe's System One decision model (typed questions in, probabilities out).
     pub jev_model: String,
-    /// Jev can use its own key/endpoint; falls back to the barista's.
+    /// TypeSafe key (or empty to reuse the barista's key when Jev goes through OpenRouter).
     pub jev_api_key: String,
+    /// https://api.typesafe.ai/v1 (direct) or https://openrouter.ai/api/v1 (model ~typesafe/jev-latest).
     pub jev_base_url: String,
     pub yolo: bool,
 }
+
+pub const TYPESAFE: &str = "https://api.typesafe.ai/v1";
+pub const OPENROUTER: &str = "https://openrouter.ai/api/v1";
 
 pub fn home() -> PathBuf {
     match env::var("ESPRESSO_HOME") {
@@ -39,11 +43,11 @@ impl Config {
         };
         Config {
             api_key: get("api_key", "OPENROUTER_API_KEY", ""),
-            base_url: get("base_url", "ESPRESSO_BASE_URL", "https://openrouter.ai/api/v1"),
+            base_url: get("base_url", "ESPRESSO_BASE_URL", OPENROUTER),
             model: get("model", "ESPRESSO_MODEL", "anthropic/claude-sonnet-5.5"),
-            jev_model: get("jev_model", "ESPRESSO_JEV_MODEL", "google/gemini-3.8-flash"),
-            jev_api_key: get("jev_api_key", "ESPRESSO_JEV_API_KEY", ""),
-            jev_base_url: get("jev_base_url", "ESPRESSO_JEV_BASE_URL", ""),
+            jev_model: get("jev_model", "ESPRESSO_JEV_MODEL", "jev-latest"),
+            jev_api_key: get("jev_api_key", "TYPESAFE_API_KEY", ""),
+            jev_base_url: get("jev_base_url", "ESPRESSO_JEV_BASE_URL", TYPESAFE),
             yolo: v["yolo"].as_bool().unwrap_or(false),
         }
     }
