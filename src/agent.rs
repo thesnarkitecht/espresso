@@ -49,6 +49,8 @@ impl Session {
 
     pub fn run(&mut self, prompt: &str) {
         let started = Instant::now();
+        llm::reset_usage();
+        ui::new_request();
         ui::CANCEL.store(false, std::sync::atomic::Ordering::Relaxed);
         ui::context("");
         self.trace.clear();
@@ -103,8 +105,7 @@ impl Session {
         let shots = self.criteria();
         let mut good = 0;
         if shots.is_empty() {
-            let out = self.pull(&mut active, prompt, "thinking");
-            finish(&out);
+            self.pull(&mut active, prompt, "thinking", ui::Voice::Answer);
         } else {
             eprintln!("\n  {}", ui::bold(&ui::roast(&format!("{} shot{}", shots.len(), if shots.len() == 1 { "" } else { "s" }))));
             for s in &shots {
@@ -120,7 +121,7 @@ impl Session {
                 eprintln!("\n  {} {}", ui::roast(&format!("◐ {}/{}", i + 1, shots.len())), ui::bold(&ui::crema(shot)));
                 self.history.push(json!({"role":"user","content":format!(
                     "Shot {}/{}: fully complete this criterion now using tool calls.\nCriterion: {shot}", i + 1, shots.len())}));
-                aside(&self.pull(&mut active, shot, "pulling the shot"));
+                self.pull(&mut active, shot, "pulling the shot", ui::Voice::Aside);
 
                 // ── review & fix bugs; Jev judges the evidence ──
                 let mut verdict: (bool, Option<f64>) = (false, None);
@@ -132,8 +133,7 @@ impl Session {
                     self.history.push(json!({"role":"user","content":format!(
                         "Taste test for shot {}: verify the criterion is actually met — run it, test it, read the result; don't assume. \
 Fix any bugs you find. Then reply with what you checked and a final line `VERDICT: PASS` or `VERDICT: FAIL — <why>`.{note}\nCriterion: {shot}", i + 1)}));
-                    let said = self.pull(&mut active, shot, if round == 0 { "tasting" } else { "re-tasting" });
-                    aside(&said);
+                    let said = self.pull(&mut active, shot, if round == 0 { "tasting" } else { "re-tasting" }, ui::Voice::Aside);
                     let evidence = format!("{}\n\nreviewer said:\n{said}", self.trace[mark..].join("\n"));
                     let llm_pass = said.to_uppercase().contains("VERDICT: PASS");
                     let p = ui::brew("jev is judging", || jev::judge(&self.cfg, shot, &evidence));
@@ -156,18 +156,18 @@ Fix any bugs you find. Then reply with what you checked and a final line `VERDIC
                 return stopped();
             }
             self.history.push(json!({"role":"user","content":"All shots pulled. Give the user a short, plain summary of what was done, anything that failed, and anything they need to do."}));
-            match ui::brew("serving", || llm::chat(&self.cfg, &self.history, None)) {
-                Ok(m) => {
-                    self.history.push(m.clone());
-                    finish(m["content"].as_str().unwrap_or(""));
-                }
+            let mut out = ui::Stream::new(ui::Voice::Answer);
+            let r = ui::brew("serving", || llm::chat_stream(&self.cfg, &self.history, None, Some(&mut |t: &str| out.push(t))));
+            out.finish();
+            match r {
+                Ok(m) => self.history.push(m),
                 Err(e) => ui::warn(&e),
             }
         }
 
         self.learn(prompt, &skills);
         let tally = if shots.is_empty() { String::new() } else { format!("{good}/{} shots · ", shots.len()) };
-        eprintln!("  {}\n", ui::dim(&format!("─ {tally}{} tool calls · {}", self.calls, ui::secs(started.elapsed()))));
+        eprintln!("  {}\n", ui::dim(&format!("─ {tally}{} tool calls · {}{}", self.calls, ui::secs(started.elapsed()), usage())));
     }
 
     /// Ask for success criteria. Empty for chat / trivial questions.
@@ -193,14 +193,17 @@ If it's just a question or chat that needs no work, return an empty list. Reply 
     }
 
     /// Tool-calling loop until the model answers without tools. Returns its final text.
-    fn pull(&mut self, active: &mut BTreeSet<String>, task: &str, label: &str) -> String {
+    fn pull(&mut self, active: &mut BTreeSet<String>, task: &str, label: &str, voice: ui::Voice) -> String {
         for _ in 0..STEP_LIMIT {
             if ui::cancelled() {
                 return String::new();
             }
             self.compact();
             let defs = tools::defs(active);
-            let m = match ui::brew(label, || llm::chat(&self.cfg, &self.history, Some(&defs))) {
+            let mut out = ui::Stream::new(voice);
+            let r = ui::brew(label, || llm::chat_stream(&self.cfg, &self.history, Some(&defs), Some(&mut |t: &str| out.push(t))));
+            out.finish();
+            let m = match r {
                 Ok(m) => m,
                 Err(e) => {
                     ui::warn(&e);
@@ -210,7 +213,6 @@ If it's just a question or chat that needs no work, return an empty list. Reply 
             self.history.push(m.clone());
             let text = m["content"].as_str().unwrap_or("").to_string();
             let Some(calls) = m["tool_calls"].as_array().filter(|c| !c.is_empty()) else { return text };
-            aside(&text);
             for c in calls {
                 let name = c["function"]["name"].as_str().unwrap_or("");
                 let raw = c["function"]["arguments"].as_str().unwrap_or("{}");
@@ -223,7 +225,7 @@ If it's just a question or chat that needs no work, return an empty list. Reply 
                     }
                     Ok(()) => {
                         let cfg = &self.cfg;
-                        ui::step(name, &summary(name, &args), || tools::exec(&mut tools::Ctx { cfg, active }, name, &args))
+                        ui::step(name, &summary(name, &args), || tools::exec(&mut tools::Ctx { cfg, active }, name, &args), |out, ok| note(name, &args, out, ok))
                     }
                 };
                 self.calls += 1;
@@ -347,22 +349,35 @@ fn show_pour(p: &jev::Pour) {
     eprintln!("  {} {text}", ui::badge("jev"));
 }
 
-fn finish(text: &str) {
-    if !text.trim().is_empty() {
-        ui::answer(text);
-        println!();
+/// " · 12.4k tok · $0.031" for this request, when the endpoint reports it.
+fn usage() -> String {
+    let t = llm::TOK_IN.load(std::sync::atomic::Ordering::Relaxed) + llm::TOK_OUT.load(std::sync::atomic::Ordering::Relaxed);
+    let tok = if t == 0 { String::new() } else if t < 1000 { format!(" · {t} tok") } else { format!(" · {:.1}k tok", t as f64 / 1000.0) };
+    let c = llm::cost();
+    tok + &if c > 0.0 { format!(" · ${c:.3}") } else { String::new() }
+}
+
+/// The short result shown after a tool line: what changed, or why it failed.
+fn note(name: &str, a: &Value, out: &str, ok: bool) -> String {
+    let lines = |k: &str| a[k].as_str().map_or(0, |s| s.lines().count());
+    if !ok {
+        return match name {
+            "bash" => out.rsplit("[exit ").next().map(|c| format!("exit {}", c.trim_end_matches(']'))).unwrap_or_default(),
+            _ => out.strip_prefix("error: ").unwrap_or(out).lines().next().map(|l| cut(l, 60)).unwrap_or_default(),
+        };
+    }
+    match name {
+        "edit" => format!("+{} −{}", lines("new"), lines("old")),
+        "write" => format!("+{} lines", lines("content")),
+        "read" => format!("{} lines", out.lines().count()),
+        "browser" => out.lines().next().and_then(|l| l.strip_prefix("title: ")).map(|t| cut(t, 40)).unwrap_or_default(),
+        "fetch" => format!("{} KB", out.len() / 1024),
+        _ => String::new(),
     }
 }
 
-/// The barista thinking out loud between tool calls: dim, indented, a few lines at most.
-fn aside(text: &str) {
-    let lines: Vec<&str> = text.trim().lines().filter(|l| !l.trim().is_empty() && !l.trim_start().to_uppercase().starts_with("VERDICT:")).collect();
-    for l in lines.iter().take(4) {
-        eprintln!("    {}", ui::dim(&ui::cut(l, 110)));
-    }
-    if lines.len() > 4 {
-        eprintln!("    {}", ui::dim("…"));
-    }
+fn cut(s: &str, n: usize) -> String {
+    ui::cut(s, n)
 }
 
 fn summary(name: &str, a: &Value) -> String {

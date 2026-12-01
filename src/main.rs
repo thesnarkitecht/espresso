@@ -184,19 +184,35 @@ fn repl(mut s: agent::Session) {
     rl.set_helper(Some(Bar));
     let hist = config::home().join("history");
     let _ = rl.load_history(&hist);
-    let prompt = if std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none() { "\x1b[38;5;130m☕ ›\x1b[0m " } else { "☕ › " };
+    let color = std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    let prompt = if color { "\x1b[38;5;130m☕ ›\x1b[0m " } else { "☕ › " };
+    let more = if color { "\x1b[38;5;94m  …\x1b[0m " } else { "  … " };
+    let mut pending: Vec<String> = Vec::new();
     loop {
         tiles::enable(); // re-fits after resizes
-        tiles::hint(&hint(&s.cfg));
+        if pending.is_empty() {
+            tiles::hint(&hint(&s.cfg));
+        }
         tiles::input_begin();
-        let read = rl.readline(prompt);
+        let read = rl.readline(if pending.is_empty() { prompt } else { more });
         tiles::input_end();
         let line = match read {
             Ok(l) => l,
-            Err(rustyline::error::ReadlineError::Interrupted) => continue,
+            Err(rustyline::error::ReadlineError::Interrupted) => {
+                pending.clear(); // ctrl-c drops a half-written message
+                continue;
+            }
             Err(_) => break,
         };
-        let line = line.trim();
+        // a trailing `\` holds the line and keeps going; the message is sent on a line without one
+        if let Some(part) = line.strip_suffix('\\') {
+            pending.push(part.to_string());
+            tiles::hint(&format!("{} line{} so far · finish without \\ to send", pending.len(), if pending.len() == 1 { "" } else { "s" }));
+            continue;
+        }
+        pending.push(line);
+        let joined = std::mem::take(&mut pending).join("\n");
+        let line = joined.trim();
         if line.is_empty() {
             continue;
         }
@@ -212,7 +228,14 @@ fn repl(mut s: agent::Session) {
         let (cmd, arg) = line.split_once(' ').map(|(a, b)| (a, b.trim())).unwrap_or((line, ""));
         match cmd {
             "/exit" | "/quit" | "/q" => break,
-            "/help" => help(),
+            "/help" => {
+                eprintln!();
+                for (c, d) in CMDS {
+                    eprintln!("  {} {}", ui::crema(&format!("{c:<10}")), ui::dim(d));
+                }
+                eprintln!("  {} {}", ui::crema(&format!("{:<10}", "line \\")), ui::dim("keep typing on the next line"));
+                eprintln!("  {} {}\n", ui::crema(&format!("{:<10}", "ctrl-c")), ui::dim("stop the current request (twice to leave)"));
+            }
             "/clear" => {
                 s.clear();
                 tiles::clear();
@@ -259,8 +282,17 @@ fn repl(mut s: agent::Session) {
 
 fn hint(cfg: &Config) -> String {
     let short = |m: &str| m.rsplit('/').next().unwrap_or(m).to_string();
+    let cwd = std::env::current_dir().ok();
+    let dir = cwd.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    // walk up to the repo root for .git/HEAD
+    let branch = cwd
+        .iter()
+        .flat_map(|p| p.ancestors())
+        .find_map(|p| std::fs::read_to_string(p.join(".git/HEAD")).ok())
+        .map(|h| h.trim().strip_prefix("ref: refs/heads/").unwrap_or(&h.trim()[..h.trim().len().min(7)]).to_string());
     format!(
-        "barista {} · jev {}{} · /help · /clear · ctrl-d leaves",
+        "{dir}{} · barista {} · jev {}{} · \\⏎ new line · /help",
+        branch.map(|b| format!(" ⎇ {b}")).unwrap_or_default(),
         short(&cfg.model),
         short(&cfg.jev_model),
         if cfg.yolo { " · yolo" } else { "" }

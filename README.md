@@ -57,7 +57,9 @@ It's a clean chat:
 - Your messages get a highlighted row.
 - Each tool call is a live line: a spinner with the command's output streaming beside it, settling to ✓ or ✗ with its timing.
 - Jev's decisions show as small `jev` badges.
-- Replies render as light markdown, typed out as they arrive.
+- Replies stream in token by token, rendered as markdown: headings, wrapped lists, numbered steps, quotes, links, and code blocks with a gutter.
+- Tool lines show what changed (`edit +3 −1`, `write +42 lines`, `read 120 lines`). A failed command shows its exit code and its last output lines.
+- Every request ends with a footer: shots passed, tool calls, time, tokens and cost.
 - The chat bar is pinned at the bottom. While it works, the status line cycles *brewing · caffeinating · dripping · energizing · drinking*.
 
 ```
@@ -78,7 +80,7 @@ It's a clean chat:
  ◠ caffeinating…  pulling the shot · shot 1/2 · 3.4s
 ```
 
-Ctrl-C stops a run and keeps you in the bar. Typing `/` shows the commands, and Tab completes them. `/logging` opens terminal · jev · logs panes for when you want to see everything; the same log is always in `~/.espresso/espresso.log`.
+Ctrl-C stops a run and keeps you in the bar. End a line with `\` to keep typing on the next line. The hint line shows the folder and git branch you're in. API errors explain themselves: a refused key, no credits, or an unknown model each say what to do next. Typing `/` shows the commands, and Tab completes them. `/logging` opens terminal · jev · logs panes for when you want to see everything; the same log is always in `~/.espresso/espresso.log`.
 
 ## Models
 
