@@ -17,12 +17,14 @@
 ## Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/thesnarkitecht/espresso/main/install.sh | sh
+curl -fsSL https://git.snarkitecht.coffee/thesnarkitecht/espresso/raw/branch/main/install.sh | sh
 espresso setup     # two things: the barista's key and jev's key (can be the same)
 espresso           # open the bar
 ```
 
-To build from source: `cargo install --git https://github.com/thesnarkitecht/espresso`
+The GitHub mirror works too: `curl -fsSL https://raw.githubusercontent.com/thesnarkitecht/espresso/main/install.sh | sh`. To build from source: `cargo install --git https://git.snarkitecht.coffee/thesnarkitecht/espresso`
+
+Prebuilt binaries cover Linux x86_64 and aarch64 (static musl).
 
 ## The loop
 

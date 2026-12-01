@@ -1,7 +1,10 @@
 #!/bin/sh
-# espresso installer — curl -fsSL https://raw.githubusercontent.com/thesnarkitecht/espresso/main/install.sh | sh
+# espresso installer
+#   curl -fsSL https://git.snarkitecht.coffee/thesnarkitecht/espresso/raw/branch/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/thesnarkitecht/espresso/main/install.sh | sh
 set -eu
 REPO="${ESPRESSO_REPO:-thesnarkitecht/espresso}"
+GITEA="${ESPRESSO_GITEA:-https://git.snarkitecht.coffee}"
 DIR="${ESPRESSO_INSTALL_DIR:-$HOME/.local/bin}"
 
 os=$(uname -s); arch=$(uname -m)
@@ -13,12 +16,22 @@ printf '  ( (\n   ) )\n  ┌─────┐  pulling espresso (%s)…\n  └�
 mkdir -p "$DIR"
 tmp=$(mktemp)
 trap 'rm -f "$tmp"' EXIT
-if curl -fsSL "https://github.com/$REPO/releases/latest/download/$asset" -o "$tmp"; then
+gitea_url() {
+  curl -fsSL "$GITEA/api/v1/repos/$REPO/releases/latest" | tr ',' '\n' | grep '"browser_download_url"' | grep "/$asset\"\|name=$asset\|$asset" | head -1 | cut -d'"' -f4
+}
+fetched=""
+if curl -fsSL "https://github.com/$REPO/releases/latest/download/$asset" -o "$tmp" 2>/dev/null; then
+  fetched=github
+else
+  url=$(gitea_url 2>/dev/null || true)
+  [ -n "$url" ] && curl -fsSL "$url" -o "$tmp" && fetched=gitea
+fi
+if [ -n "$fetched" ]; then
   chmod +x "$tmp"
   mv "$tmp" "$DIR/espresso"
 elif command -v cargo >/dev/null 2>&1; then
   echo "no prebuilt binary for $asset — building from source with cargo…"
-  cargo install --git "https://github.com/$REPO" --root "$(dirname "$DIR")" --force
+  cargo install --git "$GITEA/$REPO" --root "$(dirname "$DIR")" --force
 else
   echo "espresso: no release for $asset and no cargo to build from source" >&2; exit 1
 fi

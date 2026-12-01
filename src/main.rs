@@ -372,8 +372,10 @@ fn doctor(cfg: &Config) {
 
 fn update() {
     let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.display().to_string())).unwrap_or_default();
-    eprintln!("{} refilling from github.com/{REPO}…", ui::roast("☕"));
-    let script = format!("curl -fsSL https://raw.githubusercontent.com/{REPO}/main/install.sh | ESPRESSO_INSTALL_DIR='{exe}' sh");
+    eprintln!("{} refilling espresso…", ui::roast("☕"));
+    let script = format!(
+        "(curl -fsSL https://raw.githubusercontent.com/{REPO}/main/install.sh 2>/dev/null || curl -fsSL https://git.snarkitecht.coffee/{REPO}/raw/branch/main/install.sh) | ESPRESSO_INSTALL_DIR='{exe}' sh"
+    );
     match std::process::Command::new("sh").arg("-c").arg(script).status() {
         Ok(s) if s.success() => {}
         _ => {

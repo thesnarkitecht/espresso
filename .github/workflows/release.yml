@@ -45,3 +45,11 @@ jobs:
         with: { path: dist, merge-multiple: true }
       - env: { GH_TOKEN: "${{ github.token }}" }
         run: gh release create "${{ needs.check.outputs.tag }}" dist/* -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "${{ needs.check.outputs.tag }}" --generate-notes
+      - name: mirror to gitea (set the GITEA_TOKEN secret to enable)
+        env: { GITEA_TOKEN: "${{ secrets.GITEA_TOKEN }}", TAG: "${{ needs.check.outputs.tag }}" }
+        if: env.GITEA_TOKEN != ''
+        run: |
+          api=https://git.snarkitecht.coffee/api/v1/repos/thesnarkitecht/espresso
+          id=$(curl -fsS -X POST "$api/releases" -H "Authorization: token $GITEA_TOKEN" -H "Content-Type: application/json" \
+            -d "{\"tag_name\":\"$TAG\",\"target_commitish\":\"$GITHUB_SHA\",\"name\":\"$TAG\"}" | jq -r .id)
+          for f in dist/*; do curl -fsS -X POST "$api/releases/$id/assets?name=$(basename $f)" -H "Authorization: token $GITEA_TOKEN" -F "attachment=@$f"; done
