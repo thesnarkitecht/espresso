@@ -1,11 +1,28 @@
 name: release
+# Publishes v<Cargo.toml version> when that release doesn't exist yet. Bump the version to ship.
 on:
   push:
-    tags: ["v*"]
+    branches: [main]
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      new: ${{ steps.v.outputs.new }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          tag="v$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then echo "new=false" >> "$GITHUB_OUTPUT"; else echo "new=true" >> "$GITHUB_OUTPUT"; fi
   build:
+    needs: check
+    if: needs.check.outputs.new == 'true'
     strategy:
       matrix:
         include:
@@ -21,7 +38,13 @@ jobs:
       - run: rustup target add ${{ matrix.target }}
       - run: cargo build --release --target ${{ matrix.target }}
       - run: cp target/${{ matrix.target }}/release/espresso ${{ matrix.asset }}
-      - run: gh release create ${{ github.ref_name }} --title ${{ github.ref_name }} --generate-notes || true
-        env: { GH_TOKEN: "${{ github.token }}" }
-      - run: gh release upload ${{ github.ref_name }} ${{ matrix.asset }} --clobber
-        env: { GH_TOKEN: "${{ github.token }}" }
+      - uses: actions/upload-artifact@v4
+        with: { name: "${{ matrix.asset }}", path: "${{ matrix.asset }}" }
+  publish:
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: dist, merge-multiple: true }
+      - env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh release create "${{ needs.check.outputs.tag }}" dist/* -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "${{ needs.check.outputs.tag }}" --generate-notes
