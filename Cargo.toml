@@ -1,0 +1,19 @@
+[package]
+name = "espresso"
+version = "0.1.0"
+edition = "2021"
+description = "A light, strong agent CLI. Jev does the grunt work."
+license = "MIT"
+
+[dependencies]
+ureq = { version = "2", features = ["json"] }
+serde_json = "1"
+headless_chrome = { version = "1.0.22", features = ["fetch"] }
+rustyline = { version = "17", default-features = false, features = ["with-file-history"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
